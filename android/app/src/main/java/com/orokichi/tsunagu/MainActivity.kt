@@ -121,7 +121,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        if (Prefs.paired(this)) LinkService.start(this)
+        // Paired or not, the link service runs: unpaired it only looks for PCs on
+        // the same Wi-Fi (auto-discovery).
+        LinkService.start(this)
         setContent { TsunaguTheme { Root() } }
         handleLoc(intent)
     }
@@ -140,7 +142,7 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) return
-        startService(Intent(this, LinkService::class.java).setAction(LinkService.ACTION_KICK).takeIf { Prefs.paired(this) } ?: return)
+        runCatching { startService(Intent(this, LinkService::class.java).setAction(LinkService.ACTION_KICK)) }
         // Permissions may have changed in system settings: report quick-settings state again.
         LinkService.instance?.scheduleSysPush()
         window.decorView.postDelayed({
@@ -161,10 +163,70 @@ fun TsunaguTheme(content: @Composable () -> Unit) {
 fun Root() {
     val ctx = LocalContext.current
     var paired by remember { mutableStateOf(Prefs.paired(ctx)) }
+    val pairVersion by LinkService.pairVersion.collectAsState()
+    LaunchedEffect(pairVersion) { paired = Prefs.paired(ctx) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { paired = Prefs.paired(ctx) }
     Surface(color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxSize()) {
         AnimatedContent(paired, transitionSpec = { (fadeIn() + scaleIn(initialScale = 0.92f)) togetherWith (fadeOut() + scaleOut(targetScale = 1.05f)) }, label = "root") { p ->
-            if (p) HomeScreen(onUnpair = { LinkService.stop(ctx); Prefs.unpair(ctx); paired = false })
+            if (p) HomeScreen(onUnpair = {
+                Prefs.unpair(ctx); paired = false
+                // Keep running, now only looking for PCs nearby.
+                LinkService.instance?.repair() ?: LinkService.start(ctx)
+            })
             else PairScreen(onPaired = { paired = true })
+        }
+    }
+    PairRequestDialog()
+}
+
+/** A PC on the same Wi-Fi asked to pair (its user pressed 接続): one tap here. */
+@Composable
+fun PairRequestDialog() {
+    val req by LinkService.pairRequest.collectAsState()
+    val r = req ?: return
+    AlertDialog(
+        onDismissRequest = {},
+        icon = { QuickShareMark(40.dp) },
+        title = { Text("${r.name} と接続しますか？") },
+        text = { Text((if (r.desc.isNotEmpty()) "同じ Wi-Fi の ${r.desc} から" else "同じ Wi-Fi の PC から") + "接続のリクエストがあります。心当たりがあれば「接続」をタップしてください。次回からは自動でつながります。") },
+        confirmButton = { Button(onClick = { LinkService.instance?.acceptPair() }, shapes = ButtonDefaults.shapes()) { Text("接続") } },
+        dismissButton = { TextButton(onClick = { LinkService.instance?.rejectPair() }) { Text("拒否") } },
+    )
+}
+
+/** 「近くの PC」: Quick Link pages open on the same Wi-Fi (auto-discovery). */
+@Composable
+fun NearbyCard(title: String, note: String) {
+    val nearby by LinkService.nearby.collectAsState()
+    val discovery by LinkService.discovery.collectAsState()
+    val cs = MaterialTheme.colorScheme
+    Card(shape = RoundedCornerShape(32.dp), colors = CardDefaults.cardColors(containerColor = cs.surfaceContainerLowest), modifier = Modifier.fillMaxWidth().animateContentSize()) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Icon(Icons.Rounded.Wifi, null, tint = cs.primary)
+                Column(Modifier.weight(1f)) {
+                    Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(if (discovery == "on") "同じ Wi-Fi の PC を探しています" else "Wi-Fi につなぐと自動で探します",
+                        style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                }
+                if (discovery == "on") LoadingIndicator(Modifier.size(36.dp))
+            }
+            nearby.forEach { pc ->
+                ListItem(
+                    leadingContent = {
+                        Box(Modifier.size(44.dp).clip(MaterialShapes.Cookie9Sided.toShape()).background(cs.secondaryContainer), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Rounded.Computer, null, tint = cs.onSecondaryContainer)
+                        }
+                    },
+                    headlineContent = { Text(pc.name, fontWeight = FontWeight.SemiBold) },
+                    supportingContent = { if (pc.desc.isNotEmpty()) Text(pc.desc) },
+                    trailingContent = {
+                        Button(onClick = { LinkService.instance?.pairWithNearby(pc) }, shapes = ButtonDefaults.shapes()) { Text("接続") }
+                    },
+                    colors = ListItemDefaults.colors(containerColor = cs.surfaceContainerLowest),
+                )
+            }
+            if (nearby.isEmpty()) Text(note, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
         }
     }
 }
@@ -192,8 +254,10 @@ fun PairScreen(onPaired: () -> Unit) {
     var err by remember { mutableStateOf<String?>(null) }
     fun pair(c: String, secret: String) {
         Prefs.pair(ctx, c, secret)
-        LinkService.start(ctx); onPaired()
+        LinkService.instance?.repair() ?: LinkService.start(ctx)
+        onPaired()
     }
+    LaunchedEffect(Unit) { if (LinkService.instance == null) LinkService.start(ctx) }
     val scan = rememberLauncherForActivityResult(ScanContract()) { r ->
         val parts = r.contents?.split(":")
         if (parts != null && parts.size == 3 && parts[0] == "tsunagu") pair(parts[1], parts[2])
@@ -209,9 +273,10 @@ fun PairScreen(onPaired: () -> Unit) {
         Spacer(Modifier.height(24.dp))
         MorphBadge(false, 150, Icons.Rounded.Devices)
         Text("PC とつなぐ", style = MaterialTheme.typography.displayMedium, fontWeight = FontWeight.Black)
-        Text("PC のブラウザで tsunagu-link.vercel.app を開き、表示された QR コードをスキャンしてください。",
+        Text("PC のブラウザで tsunagu-link.vercel.app を開いてください。同じ Wi-Fi なら、PC が下に自動で表示されます。",
             style = MaterialTheme.typography.bodyLarge, textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text("コードの入力は初回だけです。次回からは、同じ Wi-Fi につながっていれば自動で接続します。",
+        NearbyCard("近くの PC", "見つからないときは、PC とスマホが同じ Wi-Fi につながっているか確認するか、QR コード・コードで接続してください。")
+        Text("次回からは、同じ Wi-Fi につながっていれば自動で接続します。",
             style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Button(
             onClick = { scan.launch(ScanOptions().setPrompt("PC の QR コードを読み取る").setBeepEnabled(false).setOrientationLocked(false).setDesiredBarcodeFormats(ScanOptions.QR_CODE)) },
@@ -240,7 +305,7 @@ data class Perm(val icon: ImageVector, val title: String, val desc: String, val 
 
 const val GROUP_LINK = "通知・メッセージ・通話"
 const val GROUP_FILES = "写真とファイル"
-const val GROUP_DEVICE = "探す・スマホ操作"
+const val GROUP_DEVICE = "探す"
 const val GROUP_SYSTEM = "システム"
 val PERM_GROUPS = listOf(GROUP_LINK, GROUP_FILES, GROUP_DEVICE, GROUP_SYSTEM)
 
@@ -253,11 +318,9 @@ val PERMS = listOf(
     Perm(Icons.Rounded.Folder, "エクスプローラー（全ファイル）", "スマホ内のファイルを PC から閲覧・送受信・削除・名前変更", special = "allfiles", group = GROUP_FILES),
     Perm(Icons.Rounded.MyLocation, "位置情報", "「探す」でスマホの現在地を PC の地図（OpenStreetMap）に表示", listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), group = GROUP_DEVICE),
     Perm(Icons.Rounded.LocationSearching, "位置情報（常に許可）", "アプリを開いていないときも「探す」で現在地を取得します", special = "location_always", group = GROUP_DEVICE),
-    Perm(Icons.Rounded.TouchApp, "ユーザー補助（リモート操作）", "PC の「スマホ操作」からタップ・スワイプ・文字入力・戻る／ホームで操作します", special = "accessibility", group = GROUP_DEVICE),
-    Perm(Icons.Rounded.ScreenShare, "画面ミラーリング", "PC にスマホの画面を表示します。ユーザー補助がオンなら、許可のダイアログを出さずにそのまま映ります（なめらかモードだけ毎回確認）", special = "projection", group = GROUP_DEVICE),
     Perm(Icons.Rounded.NotificationsActive, "アプリの通知", "受信ファイル・リンク・鳴らす機能の通知", listOf(Manifest.permission.POST_NOTIFICATIONS)),
     Perm(Icons.Rounded.BatterySaver, "バックグラウンドで常時接続", "電池の最適化を除外して接続を維持", special = "battery", group = GROUP_SYSTEM),
-    Perm(Icons.Rounded.OpenInNew, "リンクを直接開く", "PC から送ったリンクを即座に開く（他のアプリの上に表示）", special = "overlay", group = GROUP_SYSTEM),
+    Perm(Icons.Rounded.OpenInNew, "他のアプリの上に表示", "PC からのファイル受信中の画面・接続リクエストを他のアプリの上に表示し、PC から送ったリンクを即座に開きます", special = "overlay", group = GROUP_SYSTEM),
     Perm(Icons.Rounded.ScreenRotation, "システム設定の変更", "PC のクイック設定から自動回転を切り替え", special = "write_settings", group = GROUP_SYSTEM),
     Perm(Icons.Rounded.DoNotDisturbOn, "サイレントモードへのアクセス", "PC からマナーモード（ミュート）とサイレントモードを切り替え", special = "dnd", group = GROUP_SYSTEM),
 )
@@ -269,8 +332,6 @@ fun granted(ctx: Context, p: Perm): Boolean = when (p.special) {
     "allfiles" -> android.os.Environment.isExternalStorageManager()
     "write_settings" -> SysControls.canWrite(ctx)
     "dnd" -> SysControls.dndAccess(ctx)
-    "accessibility" -> QuickLinkAccessibilityService.enabled(ctx)
-    "projection" -> MirrorService.running
     "location_always" -> Features.locAlways(ctx)
     // Partial ("selected photos") access counts: the chosen photos/videos are usable.
     "media" -> (ctx.checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED &&
@@ -313,6 +374,10 @@ fun HomeScreen(onUnpair: () -> Unit) {
             val primary: @Composable ColumnScope.() -> Unit = {
                 SectionTitle("接続")
                 StatusHero(connected, via)
+                val nearby by LinkService.nearby.collectAsState()
+                AnimatedVisibility(!connected && nearby.isNotEmpty()) {
+                    NearbyCard("ほかの PC が見つかりました", "")
+                }
                 QuickActions(connected, onFiles = { pick.launch(arrayOf("*/*")) }, onClip = { ctx.startActivity(Intent(ctx, ClipActivity::class.java)) })
                 TransfersCard(transfers)
                 SectionTitle("この PC")
@@ -449,7 +514,7 @@ fun QuickActions(connected: Boolean, onFiles: () -> Unit, onClip: () -> Unit) {
     Row(horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween), modifier = Modifier.fillMaxWidth()) {
         ToggleButton(checked = false, onCheckedChange = { onFiles() }, enabled = connected,
             shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(), modifier = Modifier.weight(1f).height(72.dp)) {
-            Icon(Icons.Rounded.Share, null); Spacer(Modifier.width(8.dp)); Text("PC にファイルを送る", maxLines = 2)
+            QuickShareMark(24.dp); Spacer(Modifier.width(8.dp)); Text("PC にファイルを送る", maxLines = 2)
         }
         ToggleButton(checked = false, onCheckedChange = { onClip() }, enabled = connected,
             shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(), modifier = Modifier.weight(1f).height(72.dp)) {
@@ -540,13 +605,31 @@ fun PcCard(connected: Boolean) {
 
 @Composable
 fun TransfersCard(transfers: List<Transfer>) {
+    val ctx = LocalContext.current
+    val active = transfers.any { it.state == "active" }
+    // The burst the animation shows: the files of the transfer in progress, or
+    // the ones that just finished (kept on screen for a few seconds).
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(transfers) { now = System.currentTimeMillis(); kotlinx.coroutines.delay(6000); now = System.currentTimeMillis() }
+    val dir = transfers.firstOrNull { it.state == "active" }?.incoming ?: transfers.firstOrNull()?.incoming
+    val burst = transfers.filter { it.incoming == dir && now - it.started < 5 * 60_000 }.take(8)
+    val showFlow = active || now - LinkService.lastTransferEnd < 5000
     AnimatedVisibility(transfers.isNotEmpty()) {
         Card(shape = RoundedCornerShape(32.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest)) {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("ファイル転送", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    QuickShareMark(24.dp)
+                    Text("Quick Share", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                }
+                AnimatedVisibility(showFlow && burst.isNotEmpty()) { TransferSummary(burst, Prefs.pcName(ctx)) }
                 transfers.take(5).forEach { t ->
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Icon(if (t.incoming) Icons.Rounded.Download else Icons.Rounded.Upload, null, tint = MaterialTheme.colorScheme.primary)
+                        Box {
+                            FileTypeBadge(t.name, t.mime, 36.dp)
+                            Icon(if (t.incoming) Icons.Rounded.Download else Icons.Rounded.Upload, null,
+                                tint = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.align(Alignment.BottomEnd).offset(4.dp, 4.dp).size(16.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary).padding(2.dp))
+                        }
                         Column(Modifier.weight(1f)) {
                             Text(t.name, maxLines = 1, style = MaterialTheme.typography.bodyMedium)
                             when (t.state) {
@@ -555,6 +638,7 @@ fun TransfersCard(transfers: List<Transfer>) {
                                 else -> Text("失敗しました", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                             }
                         }
+                        if (t.incoming && t.state == "done" && t.uri != null) TextButton(onClick = { openUri(ctx, t) }) { Text("開く") }
                     }
                 }
             }
@@ -630,11 +714,6 @@ fun grant(ctx: Context, p: Perm, request: (Array<String>) -> Unit) {
         }
         "write_settings" -> runCatching { ctx.startActivity(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:${ctx.packageName}"))) }
         "dnd" -> runCatching { ctx.startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)) }
-        // ユーザー補助 is switched on in system settings; the app cannot ask for it
-        // with a dialog, only open that screen.
-        "accessibility" -> runCatching { ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
-        // 画面共有 raises the system MediaProjection dialog (every time).
-        "projection" -> MirrorService.request(ctx)
         // 常に許可 has no runtime dialog on Android 11+: the app asks in the
         // foreground and, when needed, sends the user to the location settings.
         "location_always" -> ctx.startActivity(Intent(ctx, MainActivity::class.java)

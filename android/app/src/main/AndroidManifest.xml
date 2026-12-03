@@ -42,10 +42,9 @@
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
     <!-- Auto-rotate toggle from the PC; granted by the user in system settings -->
     <uses-permission android:name="android.permission.WRITE_SETTINGS" tools:ignore="ProtectedPermissions" />
+    <!-- Opening links from the PC, and the incoming-transfer / pairing screen drawn over other apps -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission" />
-    <!-- 画面ミラーリング: the capture runs as a mediaProjection foreground service -->
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
 
     <uses-feature android:name="android.hardware.telephony" android:required="false" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
@@ -66,7 +65,7 @@
             </intent-filter>
         </activity>
 
-        <activity android:name=".ShareActivity" android:exported="true" android:label="@string/share_label"
+        <activity android:name=".ShareActivity" android:exported="true" android:label="@string/share_label" android:icon="@drawable/ic_quick_share"
             android:theme="@style/Theme.Tsunagu.Transparent" android:excludeFromRecents="true" android:noHistory="true">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
@@ -86,24 +85,6 @@
         <service android:name=".LinkService" android:exported="false" android:foregroundServiceType="specialUse|location">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keeps a peer-to-peer link to the user's PC for notification, SMS, call and file sync" />
-        </service>
-
-        <!-- 画面ミラーリング: captures the screen and streams it to the PC -->
-        <service android:name=".MirrorService" android:exported="false"
-            android:foregroundServiceType="mediaProjection" />
-
-        <activity android:name=".MirrorActivity" android:exported="false"
-            android:theme="@style/Theme.Tsunagu.Transparent" android:excludeFromRecents="true" android:noHistory="true" android:taskAffinity="" />
-
-        <!-- ユーザー補助（リモート操作）: taps, swipes, text and global keys from the PC -->
-        <service android:name=".QuickLinkAccessibilityService" android:exported="true"
-            android:label="@string/app_name"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-            <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
-            </intent-filter>
-            <meta-data android:name="android.accessibilityservice"
-                android:resource="@xml/accessibility_service_config" />
         </service>
 
         <service android:name=".NotifListener" android:exported="true" android:label="@string/app_name"
@@ -129,5 +110,7 @@
             <intent-filter><action android:name="android.intent.action.PHONE_STATE" /></intent-filter>
         </receiver>
         <receiver android:name=".ActionReceiver" android:exported="false" />
+        <!-- 自動検出: 「接続」/「拒否」 on a pairing request notification -->
+        <receiver android:name=".PairReceiver" android:exported="false" />
     </application>
 </manifest>

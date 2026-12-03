@@ -12,8 +12,8 @@ android {
         applicationId = "com.orokichi.tsunagu"
         minSdk = 31
         targetSdk = 35
-        versionCode = 15
-        versionName = "1.6.0"
+        versionCode = 16
+        versionName = "1.7.0"
     }
 
     signingConfigs {
@@ -53,6 +53,10 @@ dependencies {
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.1")
+    // Compose drawn over other apps (TransferOverlay) needs its own lifecycle / saved-state owner.
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.1")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.9.1")
+    implementation("androidx.savedstate:savedstate-ktx:1.2.1")
     implementation("androidx.webkit:webkit:1.14.0")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")

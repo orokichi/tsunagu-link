@@ -76,11 +76,6 @@
       "name": "メッセージ",
       "short_name": "メッセージ",
       "url": "/?view=messages"
-    },
-    {
-      "name": "スマホ操作",
-      "short_name": "スマホ操作",
-      "url": "/?view=remote"
     }
   ]
 }

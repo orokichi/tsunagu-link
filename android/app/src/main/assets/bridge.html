@@ -67,7 +67,7 @@ let peer = null, conn = null, target = '', hello = {}, retry = 1500, timer = nul
 let welcomedCloud = false;
 function st(s) { N.onStatus(s); }
 function schedule(full) {
-  if (cloudHold) return;
+  if (cloudHold || !target) return;
   clearTimeout(timer);
   timer = setTimeout(() => { if (full || !peer || peer.destroyed || !peer.open) init(); else connect(); }, retry);
   retry = Math.min(retry * 1.6, 30000);
@@ -146,6 +146,106 @@ window.Lan = {
   }
 };
 
+
+// ---------------- auto-discovery (同じ Wi-Fi の PC を見つける) ----------------
+// Browsers (and this WebView) cannot multicast, so both sides meet in PeerJS
+// "lobby" slots named after a hash of their shared public IP, which the
+// stateless function at tsunagu-link.vercel.app/api/ip computes. A knock on a
+// slot exchanges `lq_hi`; a PC also carries its pairing code, so a phone that is
+// already paired with it simply dials it, and a new PC can be offered to the
+// user (pairing still needs one tap: see LinkService.onLobby).
+const LOBBY_SLOTS = 6, LOBBY_KEY_URL = 'https://tsunagu-link.vercel.app/api/ip';
+let lobby = null, lobbySlot = -1, lobbyKey = '', lobbySelf = {}, lobbyTimer = null, lobbyEpoch = 0, lobbyQuiet = false;
+const lobbyConns = new Map();
+function lobbyEmit(o) { try { N.onLobby(JSON.stringify(o)); } catch (e) {} }
+function lobbyId(n) { return 'quicklink-lobby-' + lobbyKey + '-' + n; }
+function lobbyHi() { return Object.assign({ t: 'lq_hi', v: 1, role: 'phone' }, lobbySelf); }
+function lobbyClear() { clearInterval(lobbyTimer); clearTimeout(lobbyTimer); lobbyTimer = null; }
+async function lobbyStart() {
+  const epoch = ++lobbyEpoch;
+  lobbyClear();
+  try { if (lobby) lobby.destroy(); } catch (e) {}
+  lobby = null; lobbySlot = -1; lobbyConns.clear();
+  let key = '';
+  try {
+    const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 8000);
+    const r = await fetch(LOBBY_KEY_URL, { cache: 'no-store', signal: ctl.signal });
+    clearTimeout(to);
+    if (r.ok) key = String((await r.json()).key || '');
+  } catch (e) {}
+  if (epoch !== lobbyEpoch) return;
+  if (!/^[0-9a-f]{8,32}$/.test(key)) {
+    lobbyEmit({ kind: 'state', state: 'off' });
+    lobbyTimer = setTimeout(() => { if (epoch === lobbyEpoch) lobbyStart(); }, 60000);
+    return;
+  }
+  lobbyKey = key;
+  for (let n = 0; n < LOBBY_SLOTS; n++) {
+    if (epoch !== lobbyEpoch) return;
+    const p = await new Promise((res) => {
+      let pr;
+      try { pr = new Peer(lobbyId(n), { debug: 0 }); } catch (e) { res(null); return; }
+      const to = setTimeout(() => { try { pr.destroy(); } catch (e) {} res(null); }, 10000);
+      pr.on('open', () => { clearTimeout(to); res(pr); });
+      pr.on('error', (e) => {
+        if (e && e.type === 'peer-unavailable') return; // a knock on an empty slot
+        if (!pr.open) { clearTimeout(to); try { pr.destroy(); } catch (x) {} res(null); }
+      });
+    });
+    if (!p) continue;
+    if (epoch !== lobbyEpoch) { try { p.destroy(); } catch (e) {} return; }
+    lobby = p; lobbySlot = n;
+    p.on('connection', (c) => lobbyAttach(c));
+    p.on('disconnected', () => { if (!p.destroyed) { try { p.reconnect(); } catch (e) {} } });
+    lobbyEmit({ kind: 'state', state: 'on' });
+    lobbyProbe();
+    lobbyTimer = setInterval(lobbyProbe, 12000);
+    return;
+  }
+  lobbyEmit({ kind: 'state', state: 'off' });
+  lobbyTimer = setTimeout(() => { if (epoch === lobbyEpoch) lobbyStart(); }, 60000);
+}
+function lobbyProbe() {
+  if (!lobby || lobby.destroyed || !lobby.open || lobbyQuiet) return;
+  for (let n = 0; n < LOBBY_SLOTS; n++) {
+    if (n === lobbySlot) continue;
+    const id = lobbyId(n), cur = lobbyConns.get(id);
+    if (cur && cur.open) { try { cur.send(lobbyHi()); } catch (e) {} continue; }
+    let c = null;
+    try { c = lobby.connect(id, { reliable: true, serialization: 'json' }); } catch (e) { c = null; }
+    if (c) lobbyAttach(c);
+  }
+}
+function lobbyAttach(c) {
+  const id = c.peer, old = lobbyConns.get(id);
+  if (old && old !== c) { try { old.close(); } catch (e) {} }
+  lobbyConns.set(id, c);
+  const idle = setTimeout(() => { if (!c.open) { try { c.close(); } catch (e) {} if (lobbyConns.get(id) === c) lobbyConns.delete(id); } }, 9000);
+  c.on('open', () => { clearTimeout(idle); try { c.send(lobbyHi()); } catch (e) {} });
+  c.on('data', (m) => {
+    if (!m || typeof m !== 'object') return;
+    if (m.t === 'lq_hi' && m.role === 'pc' && typeof m.code === 'string') {
+      lobbyEmit({ kind: 'pc', id: id, name: String(m.name || 'PC'), os: String(m.os || ''), browser: String(m.browser || ''), code: m.code, connected: !!m.connected });
+    } else if (m.t === 'lq_pair' && typeof m.code === 'string' && typeof m.ticket === 'string') {
+      lobbyEmit({ kind: 'pair', id: id, name: String(m.name || 'PC'), os: String(m.os || ''), browser: String(m.browser || ''), code: m.code, ticket: m.ticket });
+    } else if (m.t === 'lq_pair_cancel') {
+      lobbyEmit({ kind: 'cancel', id: id });
+    }
+  });
+  c.on('close', () => { clearTimeout(idle); if (lobbyConns.get(id) === c) lobbyConns.delete(id); });
+  c.on('error', () => {});
+}
+window.L = {
+  start(selfJson) { lobbySelf = JSON.parse(selfJson); lobbyStart(); },
+  update(selfJson) { lobbySelf = JSON.parse(selfJson); },
+  stop() { lobbyEpoch++; lobbyClear(); try { if (lobby) lobby.destroy(); } catch (e) {} lobby = null; lobbyConns.clear(); },
+  // While a PC is connected there is nothing to look for: stop knocking (the
+  // lobby id stays registered, so a PC can still find this phone).
+  quiet(on) { lobbyQuiet = !!on; if (!on) lobbyProbe(); },
+  probe() { if (!lobby || lobby.destroyed) lobbyStart(); else lobbyProbe(); },
+  reply(id, json) { const c = lobbyConns.get(id); if (c && c.open) { try { c.send(JSON.parse(json)); return true; } catch (e) {} } return false; }
+};
+
 window.B = {
   start(code, helloJson) { target = 'tsunagu-link-' + code.toLowerCase(); hello = JSON.parse(helloJson); retry = 1500; active = 'cloud'; cloudHold = false; closeLan(false); init(); },
   setActive(via) {
@@ -166,10 +266,11 @@ window.B = {
     }
   },
   kick() {
+    if (!target) return; // not paired yet: only the discovery lobby runs
     if (active === 'lan' || active === 'usb') return; // dialed by the PC; nothing to redial here
     if (!conn || !conn.open || !welcomedCloud) { retry = 500; schedule(!peer || !peer.open); }
   },
-  stop() { clearTimeout(timer); closeLan(false); try { conn && conn.close(); peer && peer.destroy(); } catch (e) {} conn = null; peer = null; active = 'cloud'; cloudHold = false; st('idle'); },
+  stop() { clearTimeout(timer); closeLan(false); target = ''; try { conn && conn.close(); peer && peer.destroy(); } catch (e) {} conn = null; peer = null; active = 'cloud'; cloudHold = false; st('idle'); },
   send(json) {
     // The USB cable is written by the native side; never leak a message onto
     // another transport while it is the live one.
@@ -179,26 +280,6 @@ window.B = {
     for (const via of order) {
       if (via === 'lan') { const r = lanSendObj(JSON.parse(json)); if (r >= 0) return r; }
       else if (conn && conn.open) { conn.send(JSON.parse(json)); return conn.dataChannel ? conn.dataChannel.bufferedAmount : 0; }
-    }
-    return -1;
-  },
-  // One mirroring frame. Called with the JPEG already base64-encoded, so the
-  // message is built here instead of being parsed out of a JSON string, and a
-  // frame is DROPPED when the channel still holds one: the newest picture is the
-  // one worth showing, and a queue of stale frames is exactly what made control
-  // feel slow (every tap waited behind them).
-  frame(b64, w, h, ts) {
-    if (active === 'usb') return -1;
-    if (B.buffered() > 220000) return -1;
-    const msg = { t: 'mirror_frame', d: b64, w: w, h: h, ts: ts };
-    if (active === 'lan' && lanDc && lanDc.readyState === 'open') {
-      for (const f of encodeFrames(JSON.stringify(msg))) lanDc.send(f);
-      return lanDc.bufferedAmount;
-    }
-    if (conn && conn.open) { conn.send(msg); return conn.dataChannel ? conn.dataChannel.bufferedAmount : 0; }
-    if (lanDc && lanDc.readyState === 'open') {
-      for (const f of encodeFrames(JSON.stringify(msg))) lanDc.send(f);
-      return lanDc.bufferedAmount;
     }
     return -1;
   },

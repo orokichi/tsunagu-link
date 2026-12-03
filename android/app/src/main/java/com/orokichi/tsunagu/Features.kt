@@ -92,6 +92,7 @@ class Features(private val ctx: Context) {
         val seed = runCatching { String.format("#%06X", 0xFFFFFF and ctx.getColor(android.R.color.system_accent1_500)) }.getOrNull()
         return JSONObject().put("name", name).put("model", "${Build.MANUFACTURER} ${Build.MODEL}")
             .put("android", Build.VERSION.RELEASE).put("token", token).put("seed", seed ?: JSONObject.NULL)
+            .put("dev", Prefs.devId(ctx))
             .put("lan", lanJson())
             .put("vapid", runCatching { WebPushStore.vapidPublic(ctx) }.getOrNull() ?: JSONObject.NULL)
     }

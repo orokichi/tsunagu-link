@@ -142,6 +142,9 @@ self.addEventListener('fetch', (event) => {
     return
   }
   if (url.origin !== self.location.origin) return // PeerJS cloud / push: leave alone
+  // Auto-discovery key (Vercel function): always live, never cached — it is
+  // derived from the network this PC is on right now.
+  if (url.pathname.startsWith('/api/')) return
   // Stale-while-revalidate. Both promises start synchronously so the event's
   // lifetime covers the background refresh; the page gets the cached copy at
   // once and the network answer replaces it in the cache for the next start.

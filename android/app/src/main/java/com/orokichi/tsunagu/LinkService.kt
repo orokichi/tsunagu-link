@@ -46,7 +46,14 @@ import org.json.JSONObject
 import java.io.OutputStream
 import kotlin.coroutines.resume
 
-data class Transfer(val id: String, val name: String, val size: Long, val done: Long, val incoming: Boolean, val state: String)
+data class Transfer(
+    val id: String, val name: String, val size: Long, val done: Long, val incoming: Boolean, val state: String,
+    /** MIME type (for the file-type icon in the transfer animation). */
+    val mime: String = "",
+    /** Saved file (incoming), for 「開く」. */
+    val uri: String? = null,
+    val started: Long = System.currentTimeMillis(),
+)
 
 class LinkService : Service() {
 
@@ -67,6 +74,20 @@ class LinkService : Service() {
         private val _pcRinging = MutableStateFlow(false)
         val pcRinging: StateFlow<Boolean> = _pcRinging
         @Volatile var lastClip: String = ""
+        /** 自動検出: PCs on the same Wi-Fi (not the paired one), and a pending pairing request. */
+        private val _nearby = MutableStateFlow<List<NearbyPc>>(emptyList())
+        val nearby: StateFlow<List<NearbyPc>> = _nearby
+        private val _pairRequest = MutableStateFlow<PairRequest?>(null)
+        val pairRequest: StateFlow<PairRequest?> = _pairRequest
+        /** "on" while this phone is listed in the discovery lobby. */
+        private val _discovery = MutableStateFlow("off")
+        val discovery: StateFlow<String> = _discovery
+        /** Bumped whenever the pairing changes (accepted from a notification / overlay). */
+        private val _pairVersion = MutableStateFlow(0)
+        val pairVersion: StateFlow<Int> = _pairVersion
+        const val PAIR_NOTIF = 92
+        /** When the last transfer burst ended (the in-app card keeps its "done" animation briefly). */
+        @Volatile var lastTransferEnd = 0L
         /** True while MainActivity is in front: Android 14+ only lets an app start a
          *  location foreground service with 使用中のみ permission from the foreground. */
         @Volatile var appVisible: Boolean = false
@@ -112,11 +133,14 @@ class LinkService : Service() {
     private val net = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             main.post { js("B.kick()") }
+            // A new network means a new lobby (the public IP changed): find PCs there.
+            main.removeCallbacks(lobbyRestart); main.postDelayed(lobbyRestart, 1500)
             // The LAN address may have changed with the network: push fresh info
             // (which carries the current LAN endpoints) to the connected PC.
             if (connected()) scope.launch { delay(800); sendInfo() }
         }
     }
+    private val lobbyRestart = Runnable { lobbyStart() }
     private val battery = object : android.content.BroadcastReceiver() {
         var lastSig = ""
         override fun onReceive(c: Context, i: Intent) {
@@ -182,6 +206,7 @@ class LinkService : Service() {
         scope.launch {
             while (isActive) {
                 delay(10_000)
+                pruneNearby()
                 if (!connected() || activeVia == "usb") continue
                 // Generous on purpose: the PC's browser throttles its timers
                 // while its tab is hidden (about once a minute), and dropping a
@@ -258,7 +283,6 @@ class LinkService : Service() {
                 onMessage = { m ->
                     val t = m.optString("t")
                     if (t.startsWith("file_") || t.startsWith("fs_put")) fileQueue.trySend(m to "usb")
-                    else if (isRemote(t)) remoteExec.execute { runCatching { remote(m) } }
                     else scope.launch { handle(m, "usb") }
                 },
                 onClosed = { main.post { usbClosed() } },
@@ -300,15 +324,13 @@ class LinkService : Service() {
                 scope.launch { uris.forEach { sendUri(it) } }
             }
             ACTION_SEND_TEXT -> intent.getStringExtra(EXTRA_TEXT)?.let { sendClip(it) }
-            ACTION_KICK -> main.post { js("B.kick()") }
+            ACTION_KICK -> main.post { js("B.kick()"); js("L.probe()") }
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
         instance = null
-        QuickLinkAccessibilityService.instance?.stopCapture()
-        runCatching { remoteExec.shutdownNow() }
         runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(net) }
         runCatching { unregisterReceiver(battery) }
         runCatching { unregisterReceiver(powerSave) }
@@ -322,6 +344,11 @@ class LinkService : Service() {
         activeVia = null; _via.value = ""
         ringer?.stop()
         stopVibrate()
+        main.removeCallbacks(discoveryTimeout); main.removeCallbacks(lobbyRestart); main.removeCallbacks(pairExpire)
+        clearPairRequest()
+        _nearby.value = emptyList(); _discovery.value = "off"
+        TransferOverlay.hide()
+        js("L.stop()")
         js("B.stop()")
         web?.destroy(); web = null
         scope.cancel()
@@ -339,9 +366,6 @@ class LinkService : Service() {
             // File transfers (both directions, incl. explorer uploads) must stay
             // strictly ordered, so they go through the serial file queue.
             if (t.startsWith("file_") || t.startsWith("fs_put")) fileQueue.trySend(m to via)
-            // Pointer/keyboard actions are ordered too, and they are the ones the
-            // person feels: one dedicated thread, no coroutine hop.
-            else if (isRemote(t)) remoteExec.execute { runCatching { remote(m) } }
             else scope.launch { handle(m, via) }
         }
         @JavascriptInterface fun onLanStatus(s: String) {
@@ -355,6 +379,10 @@ class LinkService : Service() {
                     js("B.setActive('cloud')")
                 }
             }
+        }
+        @JavascriptInterface fun onLobby(json: String) {
+            val o = runCatching { JSONObject(json) }.getOrNull() ?: return
+            main.post { handleLobby(o) }
         }
         @JavascriptInterface fun onLanAnswer(sdp: String) {
             lanAnswer = sdp.ifEmpty { null }
@@ -378,8 +406,159 @@ class LinkService : Service() {
     }
 
     private fun boot() {
-        val code = Prefs.code(this) ?: run { stopSelf(); return }
+        lobbyStart()
+        main.removeCallbacks(discoveryTimeout)
+        val code = Prefs.code(this)
+        if (code == null) {
+            // Not paired yet: only look for PCs (auto-discovery). Give up after a
+            // while if nobody pairs and the app is not on screen.
+            refreshFg()
+            main.postDelayed(discoveryTimeout, 15 * 60_000L)
+            return
+        }
         js("B.start(${JSONObject.quote(code)}, ${JSONObject.quote(features.hello(Prefs.token(this)).toString())})")
+    }
+
+    private val discoveryTimeout: Runnable = object : Runnable {
+        override fun run() {
+            if (Prefs.paired(this@LinkService)) return
+            if (appVisible || _pairRequest.value != null) main.postDelayed(this, 5 * 60_000L) else stopSelf()
+        }
+    }
+
+    /** The pairing changed (QR / code / auto-discovery): restart the link with it. */
+    fun repair() {
+        main.post {
+            if (!ready) return@post
+            infoJob?.cancel()
+            activeVia = null; _via.value = ""
+            _pc.value = null; _pcRinging.value = false
+            js("B.stop()")
+            boot()
+            _pairVersion.value = _pairVersion.value + 1
+        }
+    }
+
+    // ---------------- 自動検出 (auto-discovery lobby) ----------------
+    private fun onWifi(): Boolean {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return false
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+
+    private fun lobbySelf(): JSONObject {
+        val h = features.hello("")
+        return JSONObject().put("name", h.optString("name")).put("model", h.optString("model"))
+            .put("dev", Prefs.devId(this)).put("lan", h.optJSONObject("lan") ?: JSONObject())
+    }
+
+    /** Join the lobby of the current network — only on Wi-Fi / Ethernet: on mobile
+     *  data the public IP is shared with strangers (carrier NAT). */
+    private fun lobbyStart() {
+        if (!ready) return
+        if (onWifi()) js("L.start(${JSONObject.quote(lobbySelf().toString())})")
+        else { js("L.stop()"); _discovery.value = "off"; _nearby.value = emptyList() }
+    }
+
+    private fun pruneNearby() {
+        val now = System.currentTimeMillis()
+        val keep = _nearby.value.filter { now - it.seen < 45_000 }
+        if (keep.size != _nearby.value.size) _nearby.value = keep
+    }
+
+    private fun handleLobby(o: JSONObject) {
+        when (o.optString("kind")) {
+            "state" -> _discovery.value = o.optString("state")
+            "pc" -> {
+                val code = o.optString("code").uppercase()
+                if (code.isEmpty()) return
+                if (Prefs.code(this) == code) {
+                    // The PC this phone is paired with: dial it now instead of
+                    // waiting for the next retry (auto reconnect on the same Wi-Fi).
+                    _nearby.value = _nearby.value.filter { it.code != code }
+                    if (!connected()) js("B.kick()")
+                    return
+                }
+                val desc = listOf(o.optString("browser"), o.optString("os")).filter { it.isNotEmpty() }.joinToString(" · ")
+                val pc = NearbyPc(o.optString("id"), o.optString("name", "PC"), desc, code, System.currentTimeMillis())
+                _nearby.value = (listOf(pc) + _nearby.value.filter { it.id != pc.id && it.code != code }).take(6)
+            }
+            "pair" -> {
+                val code = o.optString("code").uppercase()
+                val id = o.optString("id")
+                if (Prefs.code(this) == code && connected()) { replyPair(id, true); return }
+                val desc = listOf(o.optString("browser"), o.optString("os")).filter { it.isNotEmpty() }.joinToString(" · ")
+                val req = PairRequest(id, o.optString("name", "PC"), desc, code, o.optString("ticket"))
+                _pairRequest.value = req
+                showPairNotification(req)
+                // One tap from anywhere: the request is drawn over other apps too.
+                if (!appVisible && TransferOverlay.allowed(this)) TransferOverlay.show(this)
+                main.removeCallbacks(pairExpire); main.postDelayed(pairExpire, 3 * 60_000L)
+            }
+            "cancel" -> if (_pairRequest.value?.id == o.optString("id")) clearPairRequest()
+        }
+    }
+
+    private val pairExpire = Runnable { clearPairRequest() }
+
+    private fun clearPairRequest() {
+        _pairRequest.value = null
+        getSystemService(NotificationManager::class.java).cancel(PAIR_NOTIF)
+    }
+
+    private fun replyPair(id: String, ok: Boolean) {
+        js("L.reply(${JSONObject.quote(id)}, ${JSONObject.quote(JSONObject().put("t", "lq_pair_result").put("ok", ok).toString())})")
+    }
+
+    /** 「接続」 on a pairing request: pair with that PC using its one-time ticket. */
+    fun acceptPair() {
+        main.post {
+            val r = _pairRequest.value ?: return@post
+            clearPairRequest()
+            val oldToken = Prefs.token(this)
+            if (oldToken.isNotEmpty() && Prefs.code(this) != r.code) runCatching { WebPushStore.clearToken(this, oldToken) }
+            Prefs.pairWith(this, r.code, r.ticket, r.name)
+            replyPair(r.id, true)
+            _nearby.value = _nearby.value.filter { it.code != r.code }
+            repair()
+        }
+    }
+
+    fun rejectPair() {
+        main.post {
+            val r = _pairRequest.value ?: return@post
+            clearPairRequest()
+            replyPair(r.id, false)
+        }
+    }
+
+    /** 「近くの PC」→「接続」: this phone asks; the PC user allows it once. */
+    fun pairWithNearby(pc: NearbyPc) {
+        val oldToken = Prefs.token(this)
+        if (oldToken.isNotEmpty() && Prefs.code(this) != pc.code) runCatching { WebPushStore.clearToken(this, oldToken) }
+        Prefs.pairWith(this, pc.code, "", pc.name)
+        _nearby.value = _nearby.value.filter { it.code != pc.code }
+        repair()
+    }
+
+    private fun showPairNotification(r: PairRequest) {
+        val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        val accept = PendingIntent.getBroadcast(this, 93, Intent(this, PairReceiver::class.java).setAction(PairReceiver.ACCEPT), flags)
+        val reject = PendingIntent.getBroadcast(this, 94, Intent(this, PairReceiver::class.java).setAction(PairReceiver.REJECT), flags)
+        val open = PendingIntent.getActivity(this, 95, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), flags)
+        val n = Notification.Builder(this, App.CH_EVENT)
+            .setSmallIcon(R.drawable.ic_stat)
+            .setContentTitle("${r.name} と接続しますか？")
+            .setContentText(if (r.desc.isNotEmpty()) "同じ Wi-Fi の ${r.desc} から接続のリクエスト" else "同じ Wi-Fi の PC から接続のリクエスト")
+            .setContentIntent(open)
+            .addAction(Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_quick_share), "接続", accept).build())
+            .addAction(Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_stat), "拒否", reject).build())
+            .setCategory(Notification.CATEGORY_RECOMMENDATION)
+            .setTimeoutAfter(3 * 60_000L)
+            .setAutoCancel(true)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(PAIR_NOTIF, n)
     }
 
     private fun setStatus(s: String) {
@@ -391,6 +570,7 @@ class LinkService : Service() {
         }
         if (v == _status.value) return
         _status.value = v
+        js("L.quiet(${v == "connected"})")
         refreshFg()
     }
 
@@ -406,7 +586,7 @@ class LinkService : Service() {
             else -> ""
         }
         "${Prefs.pcName(this)} と接続中$route"
-    } else "PC を探しています…"
+    } else if (!Prefs.paired(this)) "同じ Wi-Fi の PC を探しています（自動検出）" else "PC を探しています…"
 
     // ---------------- 位置情報のフォアグラウンドサービス ----------------
     @Volatile private var fgLocation = false
@@ -547,7 +727,7 @@ class LinkService : Service() {
                 activeVia = via; _via.value = via
                 js("B.setActive(${JSONObject.quote(via)})")
                 withContext(Dispatchers.Main) { setStatus("connected"); refreshFg() }
-                sendInfo(); sendNotifs(); sendRemoteState()
+                sendInfo(); sendNotifs()
                 infoJob?.cancel()
                 infoJob = scope.launch { while (isActive) { delay(60_000); sendInfo() } }
             }
@@ -599,7 +779,6 @@ class LinkService : Service() {
                 "location" -> sendLocation()
                 "fs" -> sendFsList(m.optString("path"))
                 "sys" -> sendSys()
-                "remote" -> sendRemoteState()
             }
             // ---- quick settings from the PC ----
             "sys_set" -> {
@@ -684,11 +863,6 @@ class LinkService : Service() {
                     if (runCatching { startActivity(i); true }.getOrDefault(false)) toast("スマホで Quick Link の「通知へのアクセス」をオンにしてください")
                     else toast("スマホの「設定」→「通知」→「通知へのアクセス」でオンにしてください")
                 }
-                "accessibility" -> {
-                    val i = Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    if (runCatching { startActivity(i); true }.getOrDefault(false)) toast("スマホの「設定」→「ユーザー補助」で Quick Link をオンにしてください")
-                    else toast("スマホの「設定」→「ユーザー補助」で Quick Link をオンにしてください")
-                }
                 else -> launchApp("fix", "位置情報を許可する")
             }
             "notif_dismiss" -> {
@@ -715,38 +889,6 @@ class LinkService : Service() {
             "notif_reply" -> NotifListener.instance?.reply(m.optString("key"), m.optString("text"))?.let { ok -> toast(if (ok) "返信しました" else "返信できませんでした") }
             "notif_action" -> NotifListener.instance?.action(m.optString("key"), m.optInt("index"))
             "media_cmd" -> features.mediaCommand(m.optString("cmd"))
-            // ---- スマホ操作（リモート／ミラーリング） ----
-            // Pointer and key messages normally arrive on the dedicated remote
-            // thread (see remote()); this branch is the fallback for a build that
-            // sends them through the generic path.
-            "mirror_start" -> startMirror(m)
-            "mirror_stop" -> stopMirror()
-            "mirror_opts" -> QuickLinkAccessibilityService.instance?.captureOptions(
-                m.optInt("long", 900), m.optInt("q", 62),
-            )
-            "rm_tap" -> {
-                val svc = QuickLinkAccessibilityService.instance
-                if (svc == null) toast("スマホのユーザー補助がオフです")
-                else svc.tap(m.optDouble("x", .5).toFloat(), m.optDouble("y", .5).toFloat())
-            }
-            "rm_long" -> QuickLinkAccessibilityService.instance?.longPress(m.optDouble("x", .5).toFloat(), m.optDouble("y", .5).toFloat())
-            "rm_swipe" -> QuickLinkAccessibilityService.instance?.swipe(
-                m.optDouble("x1", .5).toFloat(), m.optDouble("y1", .5).toFloat(),
-                m.optDouble("x2", .5).toFloat(), m.optDouble("y2", .5).toFloat(),
-                m.optLong("ms", 160),
-            )
-            "rm_scroll" -> QuickLinkAccessibilityService.instance?.scroll(
-                m.optString("dir"), m.optDouble("x", .5).toFloat(), m.optDouble("y", .5).toFloat(),
-            )
-            "rm_text" -> QuickLinkAccessibilityService.instance?.typeText(m.optString("text"))
-            "rm_key" -> {
-                val svc = QuickLinkAccessibilityService.instance
-                if (svc == null) toast("スマホのユーザー補助がオフです")
-                else if (!svc.key(m.optString("key"))) toast("このキーは使えません")
-            }
-            "rm_hover" -> QuickLinkAccessibilityService.instance?.hover(
-                m.optDouble("x", .5).toFloat(), m.optDouble("y", .5).toFloat(),
-            )
             "sms_send" -> {
                 val ok = features.sendSms(m.optString("to"), m.optString("body"))
                 toast(if (ok) "SMS を送信しました" else "SMS を送信できませんでした（権限を確認してください）")
@@ -777,114 +919,6 @@ class LinkService : Service() {
     }
 
     fun toast(text: String) = send(msg("toast", "text" to text))
-
-    /* ---------------- スマホ操作: mirroring ---------------- */
-    /**
-     * 「画面共有を開始」.
-     *
-     * With ユーザー補助 already on — the grant the person gave once — the screen is
-     * taken through `AccessibilityService.takeScreenshot()`: no system dialog at
-     * all, so the PC really does show the phone the moment it opens. That path is
-     * limited by the platform (about one capture per 333 ms). Asking for
-     * `mode="projection"` (「なめらかモード」) uses MediaProjection instead, which is
-     * smoother but raises Android's consent dialog every time it starts.
-     */
-    private fun startMirror(m: JSONObject) {
-        if (MirrorService.running) { sendRemoteState(); return }
-        val want = m.optString("mode")
-        val long = m.optInt("long", 900)
-        val q = m.optInt("q", 62)
-        val svc = QuickLinkAccessibilityService.instance
-        if (want != "projection" && svc != null && QuickLinkAccessibilityService.enabled(this)) {
-            svc.startCapture(long, q)
-            sendRemoteState()
-            return
-        }
-        if (want != "projection" && svc == null && QuickLinkAccessibilityService.enabled(this)) {
-            // The service is switched on but not connected yet: give it a moment to
-            // come up rather than raising a dialog the person did not ask for.
-            main.postDelayed({
-                val s = QuickLinkAccessibilityService.instance
-                if (s != null) { s.startCapture(long, q); sendRemoteState() } else MirrorService.request(this)
-            }, 700)
-            return
-        }
-        MirrorService.request(this)
-    }
-
-    private fun stopMirror() {
-        QuickLinkAccessibilityService.instance?.stopCapture()
-        MirrorService.stop(this)
-        MirrorService.state = "off"
-        MirrorService.mode = ""
-        MirrorService.fps = 0
-        sendRemoteState()
-    }
-
-    /** One captured frame from the popup-free stream, already JPEG-encoded.
-     *  Frames are the only high-rate traffic on the link: a frame that cannot go
-     *  out yet is dropped instead of queued, so what the PC shows is always the
-     *  phone's newest picture and the person's taps never wait behind old ones. */
-    fun sendMirrorFrame(jpeg: ByteArray, w: Int, h: Int, ts: Long) {
-        if (!connected() || jpeg.isEmpty()) return
-        if (activeVia == "usb") {
-            val waiting = usbServer?.buffered() ?: 0L
-            if (waiting > 400_000L) return
-            send(msg("mirror_frame", "d" to Base64.encodeToString(jpeg, Base64.NO_WRAP), "w" to w, "h" to h, "ts" to ts))
-            return
-        }
-        if (!ready) return
-        val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
-        main.post {
-            if (!ready) return@post
-            // B.frame drops the frame itself when the channel is backed up.
-            web?.evaluateJavascript("B.frame(${JSONObject.quote(b64)},$w,$h,$ts)", null)
-        }
-    }
-
-    /* ---------------- スマホ操作: one ordered thread for input ---------------- */
-    /**
-     * Pointer, text and key messages run here, in the order they arrived, on a
-     * single dedicated thread. That is what makes control feel immediate: a tap
-     * is not queued behind a coroutine dispatch, and two quick taps can never
-     * reach the phone the wrong way round.
-     */
-    private val remoteExec = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
-        Thread(r, "quicklink-remote").apply { isDaemon = true }
-    }
-
-    private fun isRemote(t: String) = t.startsWith("rm_") || t == "mirror_opts"
-
-    private fun remote(m: JSONObject) {
-        val svc = QuickLinkAccessibilityService.instance
-        when (m.optString("t")) {
-            "rm_tap" -> svc?.tap(m.optDouble("x", .5).toFloat(), m.optDouble("y", .5).toFloat())
-            "rm_long" -> svc?.longPress(m.optDouble("x", .5).toFloat(), m.optDouble("y", .5).toFloat())
-            "rm_swipe" -> svc?.swipe(
-                m.optDouble("x1", .5).toFloat(), m.optDouble("y1", .5).toFloat(),
-                m.optDouble("x2", .5).toFloat(), m.optDouble("y2", .5).toFloat(),
-                m.optLong("ms", 160),
-            )
-            "rm_scroll" -> svc?.scroll(m.optString("dir"), m.optDouble("x", .5).toFloat(), m.optDouble("y", .5).toFloat())
-            "rm_text" -> svc?.typeText(m.optString("text"))
-            "rm_key" -> {
-                if (svc == null) toast("スマホのユーザー補助がオフです")
-                else if (!svc.key(m.optString("key"))) toast("このキーは使えません")
-            }
-            "rm_hover" -> svc?.hover(m.optDouble("x", .5).toFloat(), m.optDouble("y", .5).toFloat())
-            "mirror_opts" -> svc?.captureOptions(m.optInt("long", 900), m.optInt("q", 62))
-        }
-    }
-
-    /** Tells the PC what スマホ操作 can do right now (user aid on/off, mirror state). */
-    fun sendRemoteState() {
-        if (!connected()) return
-        send(msg("remote_state",
-            "acc" to QuickLinkAccessibilityService.enabled(this),
-            "mirror" to MirrorService.state,
-            "mode" to MirrorService.mode,
-            "w" to MirrorService.screenW, "h" to MirrorService.screenH, "fps" to MirrorService.fps))
-    }
 
     // ---------------- Notifications / messages to the PC ----------------
     private suspend fun sendNotifs() {
@@ -973,8 +1007,27 @@ class LinkService : Service() {
     // ---------------- Files ----------------
     private fun updateTransfer(t: Transfer) {
         if (t.incoming) incomingMeta[t.id] = t
-        _transfers.value = (listOf(t) + _transfers.value.filter { it.id != t.id }).take(20)
+        val before = _transfers.value
+        val prev = before.firstOrNull { it.id == t.id }
+        val list = (listOf(t) + before.filter { it.id != t.id }).take(20)
+        _transfers.value = list
+        // Haptics follow the animation: start / each file / done / failed.
+        val busyBefore = before.any { it.state == "active" }
+        val busyNow = list.any { it.state == "active" }
+        when {
+            prev == null && t.state == "active" -> if (busyBefore) Haptics.file(this) else Haptics.start(this)
+            prev?.state == "active" && t.state == "done" -> if (busyNow) Haptics.file(this) else Haptics.done(this)
+            prev?.state == "active" && t.state == "error" -> Haptics.error(this)
+        }
+        if (prev?.state == "active" && t.state != "active" && !busyNow) lastTransferEnd = System.currentTimeMillis()
+        // PC → phone: show the incoming transfer over whatever app is open.
+        if (t.incoming && prev == null && t.state == "active") {
+            if (!before.any { it.incoming && it.state == "active" } && System.currentTimeMillis() - lastIncomingEnd > 15_000) TransferOverlay.dismissed = false
+            if (!appVisible && !TransferOverlay.dismissed && TransferOverlay.allowed(this)) TransferOverlay.show(this)
+        }
+        if (t.incoming && t.state != "active" && !list.any { it.incoming && it.state == "active" }) lastIncomingEnd = System.currentTimeMillis()
     }
+    @Volatile private var lastIncomingEnd = 0L
 
     private suspend fun startIncoming(m: JSONObject) = withContext(Dispatchers.IO) {
         val id = m.optString("id"); val name = m.optString("name", "file")
@@ -987,7 +1040,7 @@ class LinkService : Service() {
         val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv) ?: return@withContext
         val out = contentResolver.openOutputStream(uri) ?: return@withContext
         incoming[id] = uri to out.buffered(256 * 1024)
-        updateTransfer(Transfer(id, name, m.optLong("size"), 0, true, "active"))
+        updateTransfer(Transfer(id, name, m.optLong("size"), 0, true, "active", mime = m.optString("mime", "application/octet-stream"), uri = uri.toString()))
     }
 
     private suspend fun finishIncoming(id: String) = withContext(Dispatchers.IO) {
@@ -1032,7 +1085,7 @@ class LinkService : Service() {
 
     private suspend fun sendStream(name: String, size: Long, mime: String, open: () -> java.io.InputStream?) {
         val id = java.util.UUID.randomUUID().toString().take(12)
-        var t = Transfer(id, name, size, 0, false, "active")
+        var t = Transfer(id, name, size, 0, false, "active", mime = mime)
         updateTransfer(t)
         if (!sendAwait(msg("file_start", "id" to id, "name" to name, "size" to size, "mime" to mime))) { updateTransfer(t.copy(state = "error")); return }
         val ok = runCatching {

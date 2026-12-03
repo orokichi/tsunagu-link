@@ -42,27 +42,20 @@ export interface Photo { id: string; video: boolean; time: number; thumb: string
 export interface Transfer { id: string; name: string; size: number; mime: string; done: number; dir: 'in' | 'out'; state: 'active' | 'done' | 'error'; url?: string }
 export interface Clip { text: string; time: number; from: 'pc' | 'phone' }
 export interface Toast { id: number; text: string; action?: { label: string; run: () => void } }
-/** スマホ操作（リモート／ミラーリング）: what the phone reports about the two
- *  Android permissions it needs, and how the live screen stream is doing. The
- *  frames themselves do not go through React state (that would re-render the
- *  whole desktop a dozen times a second); they reach the mirror canvas through
- *  `link.onFrame`. */
-export type MirrorState = 'off' | 'requesting' | 'live' | 'denied' | 'error'
-/** How the phone is taking the picture: "accessibility" = the popup-free
- *  accessibility screenshot stream (no dialog, the platform's ~3 fps floor),
- *  "projection" = MediaProjection (smooth, but a system dialog every start). */
-export type MirrorMode = '' | 'accessibility' | 'projection'
-export interface RemoteInfo {
-  /** ユーザー補助（リモート操作） is switched on in Android settings. */
-  acc: boolean
-  mirror: MirrorState
-  mode: MirrorMode
-  /** Phone screen size in pixels (what the touch coordinates are relative to). */
-  w: number; h: number
-  fps: number
-  reason?: string
+/** A device found by auto-discovery (same public network, see api/ip.js). */
+export interface Nearby {
+  /** Lobby peer id it answered on. */
+  id: string
+  role: 'phone' | 'pc'
+  name: string
+  model?: string
+  /** Stable id of the phone's app install (to recognise a phone paired before). */
+  dev?: string
+  /** This PC already trusts it (paired before). */
+  known: boolean
+  seen: number
 }
-export const REMOTE_OFF: RemoteInfo = { acc: false, mirror: 'off', mode: '', w: 0, h: 0, fps: 0 }
+export type DiscoveryState = 'off' | 'starting' | 'on' | 'unsupported'
 
 export type PushState = 'unsupported' | 'off' | 'on' | 'blocked' | 'busy' | 'error'
 export interface PushResult { status: number; time: number; host?: string; error?: string }
@@ -111,10 +104,12 @@ export interface State {
   share?: SharedEntry | null
   /** Kept until it can be sent (the phone was not connected yet). */
   shareQueued?: boolean
+  /** 自動検出: phones on the same Wi-Fi, and the one this PC is asking to pair. */
+  nearby: Nearby[]
+  discovery: DiscoveryState
+  pairingWith?: { id: string; name: string } | null
   /** Round-trip of the last heartbeat, for the connection badge. */
   latency?: number | null
-  /** スマホ操作（リモート／ミラーリング）の状態. */
-  remote: RemoteInfo
 }
 
 const ALPHA = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -125,12 +120,18 @@ const ls = {
   del: (k: string) => localStorage.removeItem('ts.' + k),
 }
 const CHUNK = 48 * 1024
-export const APP_VERSION = '1.6.0'
+export const APP_VERSION = '1.7.0'
 /** How often the two ends ping each other, and how long silence is tolerated
  *  before the link is treated as dead (a data channel can stay "open" long
  *  after the other side is gone: Wi-Fi roamed, laptop slept, phone lost data). */
 const HEARTBEAT_MS = 4000
 const HEARTBEAT_DEAD_MS = 14000
+/** Auto-discovery: PeerJS lobby slots keyed by the shared public network. */
+const LOBBY_SLOTS = 6
+const LOBBY_PROBE_MS = 12000
+const LOBBY_FORGET_MS = 45000
+/** A one-time pairing ticket handed to a phone the user picked from 「近くのデバイス」. */
+const TICKET_MS = 3 * 60 * 1000
 
 /** Stored LAN endpoint (自動検出 or 手動設定). */
 function parseLan(s: string | null): LanEps | null {
@@ -488,12 +489,13 @@ class Link {
     const params = new URLSearchParams(location.search)
     const focusNotif = params.get('notif') || undefined
     const sharedId = params.get('shared') || undefined
-    this.state = { status: 'starting', code, secret, pushState: pushSupported() ? (pushWanted() && Notification.permission === 'granted' ? 'on' : 'off') : 'unsupported', pushSynced: false, notifs: [], threads: [], sms: {}, smsMore: {}, smsBusy: {}, smsError: {}, calls: [], photos: [], photosMore: false, transfers: [], clips: JSON.parse(ls.get('clips') || '[]'), toasts: [], seed: ls.get('seed') || undefined, focusNotif, fsPath: '', fsItems: [], fsAccess: false, fsReady: false, locBusy: false, ringing: false, mode: ls.get('mode') === 'cloud' ? 'cloud' : 'auto', lanManual: parseLan(ls.get('lanManual')), lanBusy: false, usbSupported: usbSupported(), usbBusy: false, usbMessage: undefined, share: null, shareQueued: false, latency: null, remote: REMOTE_OFF }
+    this.state = { status: 'starting', code, secret, pushState: pushSupported() ? (pushWanted() && Notification.permission === 'granted' ? 'on' : 'off') : 'unsupported', pushSynced: false, notifs: [], threads: [], sms: {}, smsMore: {}, smsBusy: {}, smsError: {}, calls: [], photos: [], photosMore: false, transfers: [], clips: JSON.parse(ls.get('clips') || '[]'), toasts: [], seed: ls.get('seed') || undefined, focusNotif, fsPath: '', fsItems: [], fsAccess: false, fsReady: false, locBusy: false, ringing: false, mode: ls.get('mode') === 'cloud' ? 'cloud' : 'auto', lanManual: parseLan(ls.get('lanManual')), lanBusy: false, usbSupported: usbSupported(), usbBusy: false, usbMessage: undefined, share: null, shareQueued: false, latency: null, nearby: [], discovery: 'off', pairingWith: null }
     void this.start()
     // If we already know the phone's LAN endpoints (learned during a previous
     // pairing), try the direct route right away; keep retrying while offline
     // and upgrade a cloud connection to LAN when the network allows it.
     void this.tryLan()
+    void this.startLobby()
     this.startHeartbeat()
     this.healthTimer = window.setInterval(() => this.health(), 15000)
     if (sharedId) void this.openShare(sharedId)
@@ -530,7 +532,7 @@ class Link {
     })
     // Network came back (Wi-Fi roamed, VPN up, hotspot on): stop waiting out the
     // backoff and try everything again immediately.
-    window.addEventListener('online', () => { this.reconnectAttempts = 0; this.queuePcInfo(); this.reconnectNow() })
+    window.addEventListener('online', () => { this.reconnectAttempts = 0; this.queuePcInfo(); this.reconnectNow(); this.lobbyKick(true) })
     window.addEventListener('offline', () => this.queuePcInfo())
     // Browsers only allow audio after a user gesture: unlock the ring sound on
     // the first interaction so the phone can ring this PC later.
@@ -677,6 +679,181 @@ class Link {
     })
   }
 
+
+  // ---------------- 自動検出（同じ Wi-Fi のデバイスを見つける） ----------------
+  /*
+   * Browsers cannot multicast (no mDNS / UDP), so discovery uses the one thing
+   * two devices behind the same router share: their public IP. /api/ip (a
+   * stateless Vercel function) hashes it into a lobby key; this page claims the
+   * first free PeerJS id `quicklink-lobby-<key>-<n>` and, while no phone is
+   * connected, knocks on the other slots. The Android app does the same, so
+   * either side can find the other. On a knock both sides exchange `lq_hi`:
+   *  - a phone that paired with this PC before (its install id is remembered)
+   *    reconnects by itself — the phone sees this PC's code and dials it, and
+   *    this PC learns the phone's current LAN address and dials it directly;
+   *  - a new phone shows up under 「近くのデバイス」. Pressing 接続 sends it a
+   *    one-time ticket; the phone asks its user (one tap) and dials back with
+   *    the ticket, which this page accepts once.
+   * The existing QR / code pairing stays as the fallback.
+   */
+  private lobbyPeer?: PeerType
+  private lobbySlot = -1
+  private lobbyKey = ''
+  private lobbyTimer?: number
+  private lobbyEpoch = 0
+  private lobbyConns = new Map<string, DataConnection>()
+  private pairTicket?: { value: string; until: number; id: string }
+
+  private lobbyId(n: number) { return `quicklink-lobby-${this.lobbyKey}-${n}` }
+
+  private lobbyHi() {
+    const me = this.pcInfo()
+    return { t: 'lq_hi', v: 1, role: 'pc', name: me.name, os: me.os, browser: me.browser, code: this.state.code, connected: this.state.status === 'connected' }
+  }
+
+  /** Restart discovery (network changed, new pairing code). */
+  lobbyKick(full = false) {
+    if (full || !this.lobbyPeer || this.lobbyPeer.destroyed) { void this.startLobby(); return }
+    this.lobbyProbe()
+  }
+
+  private async startLobby() {
+    const epoch = ++this.lobbyEpoch
+    clearInterval(this.lobbyTimer)
+    try { this.lobbyPeer?.destroy() } catch {}
+    this.lobbyPeer = undefined; this.lobbySlot = -1
+    if (typeof RTCPeerConnection === 'undefined') { this.set({ discovery: 'unsupported' }); return }
+    this.set({ discovery: 'starting' })
+    let key = ''
+    try {
+      const r = await withTimeout(fetch('/api/ip', { cache: 'no-store' }), 8000, 'timeout')
+      if (r.ok) key = String((await r.json()).key || '')
+    } catch {}
+    if (epoch !== this.lobbyEpoch) return
+    if (!/^[0-9a-f]{8,32}$/.test(key)) {
+      this.set({ discovery: 'off' })
+      this.lobbyTimer = window.setTimeout(() => { if (epoch === this.lobbyEpoch) void this.startLobby() }, 60000)
+      return
+    }
+    this.lobbyKey = key
+    let Peer: typeof PeerType
+    try { Peer = (await import('peerjs')).default } catch { this.set({ discovery: 'off' }); return }
+    for (let n = 0; n < LOBBY_SLOTS; n++) {
+      if (epoch !== this.lobbyEpoch) return
+      const peer = await new Promise<PeerType | null>((res) => {
+        let p: PeerType
+        try { p = new Peer(this.lobbyId(n), { debug: 0 }) } catch { res(null); return }
+        const to = setTimeout(() => { try { p.destroy() } catch {} res(null) }, 10000)
+        p.on('open', () => { clearTimeout(to); res(p) })
+        p.on('error', (e: any) => {
+          if (e?.type === 'peer-unavailable') return // a knock on an empty slot
+          if (!p.open) { clearTimeout(to); try { p.destroy() } catch {} res(null) }
+        })
+      })
+      if (!peer) continue
+      if (epoch !== this.lobbyEpoch) { try { peer.destroy() } catch {} return }
+      this.lobbyPeer = peer; this.lobbySlot = n
+      peer.on('connection', (c) => this.lobbyAttach(c))
+      peer.on('disconnected', () => { if (!peer.destroyed) { try { peer.reconnect() } catch {} } })
+      this.set({ discovery: 'on' })
+      this.lobbyProbe()
+      this.lobbyTimer = window.setInterval(() => this.lobbyProbe(), LOBBY_PROBE_MS)
+      return
+    }
+    this.set({ discovery: 'off' })
+    this.lobbyTimer = window.setTimeout(() => { if (epoch === this.lobbyEpoch) void this.startLobby() }, 60000) as unknown as number
+  }
+
+  /** Knock on the other lobby slots (only while no phone is connected). */
+  private lobbyProbe() {
+    const peer = this.lobbyPeer
+    if (!peer || peer.destroyed || !peer.open) return
+    const now = Date.now()
+    const fresh = this.state.nearby.filter((x) => now - x.seen < LOBBY_FORGET_MS)
+    if (fresh.length !== this.state.nearby.length) this.set({ nearby: fresh })
+    if (this.state.status === 'connected' && !this.state.pairingWith) return
+    if (document.hidden && this.state.status === 'connected') return
+    for (let n = 0; n < LOBBY_SLOTS; n++) {
+      if (n === this.lobbySlot) continue
+      const id = this.lobbyId(n)
+      const cur = this.lobbyConns.get(id)
+      if (cur && cur.open) { try { cur.send(this.lobbyHi()) } catch {} continue }
+      let c: DataConnection
+      try { c = peer.connect(id, { reliable: true, serialization: 'json' }) } catch { continue }
+      if (!c) continue
+      this.lobbyAttach(c)
+    }
+  }
+
+  private lobbyAttach(c: DataConnection) {
+    const id = c.peer
+    const old = this.lobbyConns.get(id)
+    if (old && old !== c) { try { old.close() } catch {} }
+    this.lobbyConns.set(id, c)
+    // Knocks on empty slots never open: forget them quietly.
+    const idle = window.setTimeout(() => { if (!c.open) { try { c.close() } catch {} if (this.lobbyConns.get(id) === c) this.lobbyConns.delete(id) } }, 9000)
+    c.on('open', () => { clearTimeout(idle); try { c.send(this.lobbyHi()) } catch {} })
+    c.on('data', (d: any) => this.lobbyData(c, d))
+    c.on('close', () => { clearTimeout(idle); if (this.lobbyConns.get(id) === c) this.lobbyConns.delete(id) })
+    c.on('error', () => {})
+  }
+
+  private lobbyData(c: DataConnection, m: any) {
+    if (!m || typeof m !== 'object') return
+    if (m.t === 'lq_hi') {
+      if (m.role !== 'phone') return // another PC on the network: nothing to do with it
+      const dev = typeof m.dev === 'string' ? m.dev.slice(0, 64) : ''
+      const devs: string[] = JSON.parse(ls.get('devs') || '[]')
+      const known = !!dev && devs.includes(dev)
+      if (known) {
+        // A phone this PC already trusts: reconnect, no questions. Its LAN
+        // address may have changed (DHCP) — dial it directly right away.
+        if (this.state.status !== 'connected') {
+          if (m.lan) { this.learnLan(m.lan); this.lanAttemptAt = 0; this.lanFailures = 0; void this.tryLan() }
+          this.reconnectNow()
+        }
+        return
+      }
+      if (this.state.status === 'connected' && this.state.device && dev && this.connectedDev === dev) return
+      const entry: Nearby = { id: c.peer, role: 'phone', name: String(m.name || 'Android').slice(0, 60), model: m.model ? String(m.model).slice(0, 60) : undefined, dev, known, seen: Date.now() }
+      this.set({ nearby: [entry, ...this.state.nearby.filter((x) => x.id !== entry.id && (!dev || x.dev !== dev))].slice(0, 8) })
+      return
+    }
+    if (m.t === 'lq_pair_result') {
+      const p = this.state.pairingWith
+      if (!p || p.id !== c.peer) return
+      if (m.ok === false) {
+        this.pairTicket = undefined
+        this.set({ pairingWith: null })
+        this.toast(m.reason === 'busy' ? `${p.name} は別の PC とペアリング中です` : `${p.name} で接続が許可されませんでした`)
+      }
+      return
+    }
+  }
+  private get connectedDev() { return this.connDev }
+  private connDev = ''
+
+  /** 「近くのデバイス」→「接続」: ask that phone to pair with this PC. */
+  pairNearby(id: string) {
+    const d = this.state.nearby.find((x) => x.id === id)
+    const c = this.lobbyConns.get(id)
+    if (!d || !c || !c.open) { this.toast('そのスマートフォンが見つかりません。スマホで Quick Link を開いてください'); this.lobbyProbe(); return }
+    const value = rand(24)
+    this.pairTicket = { value, until: Date.now() + TICKET_MS, id }
+    const me = this.pcInfo()
+    try { c.send({ t: 'lq_pair', v: 1, code: this.state.code, ticket: value, name: me.name, os: me.os, browser: me.browser }) } catch { this.toast('送信できませんでした'); return }
+    this.set({ pairingWith: { id, name: d.name } })
+    window.setTimeout(() => {
+      if (this.pairTicket?.value === value) { this.pairTicket = undefined; if (this.state.pairingWith?.id === id) this.set({ pairingWith: null }) }
+    }, TICKET_MS)
+  }
+  cancelPairNearby() {
+    const p = this.state.pairingWith
+    this.pairTicket = undefined
+    this.set({ pairingWith: null })
+    if (p) { try { this.lobbyConns.get(p.id)?.send({ t: 'lq_pair_cancel' }) } catch {} }
+  }
+
   // ---------------- Liveness: heartbeat, dead-link detection, reconnect ----------------
   /** Ping the phone every few seconds and watch for its answer. A WebRTC data
    *  channel (cloud or LAN) can stay "open" long after the other end is gone —
@@ -720,7 +897,7 @@ class Link {
     const c = this.conn
     this.conn = undefined
     this.connLostAt = Date.now()
-    this.set({ status: 'waiting', via: undefined, media: undefined, incomingCall: null, pushSynced: false, sys: null, latency: null })
+    this.set({ status: 'waiting', via: undefined, media: undefined, incomingCall: null, pushSynced: false, sys: null, latency: null, nearby: [], discovery: 'off', pairingWith: null })
     try { c?.close() } catch {}
     this.stopRing(false)
     this.toast(reason === 'silent' ? '接続が応答しないため、つなぎ直しています…' : '接続が切れたため、つなぎ直しています…')
@@ -747,8 +924,9 @@ class Link {
     // It can be re-enabled after the new pairing connects.
     void this.dropPushSubscription()
     this.vapid = undefined; this.pcToken = ''
-    const code = rand(6), secret = rand(20); ls.set('code', code); ls.set('secret', secret); ls.set('trusted', '[]'); ls.del('lan')
+    const code = rand(6), secret = rand(20); ls.set('code', code); ls.set('secret', secret); ls.set('trusted', '[]'); ls.set('devs', '[]'); ls.del('lan')
     this.conn?.close(); this.pendingLan?.close(); this.set({ code, secret, status: 'starting', device: undefined, via: undefined, pushSynced: false }); void this.start()
+    this.lobbyKick()
   }
 
   get qrText() { return `tsunagu:${this.state.code}:${this.state.secret}` }
@@ -772,7 +950,7 @@ class Link {
     if (this.conn === t) {
       this.conn = undefined
       this.connLostAt = Date.now()
-      this.set({ status: 'waiting', via: undefined, media: undefined, incomingCall: null, pushSynced: false, sys: null, latency: null })
+      this.set({ status: 'waiting', via: undefined, media: undefined, incomingCall: null, pushSynced: false, sys: null, latency: null, nearby: [], discovery: 'off', pairingWith: null })
       this.stopRing(false)
       this.toast(t.kind === 'usb' ? 'USB ケーブルの接続が切れました' : 'スマートフォンとの接続が切れました')
       this.scheduleReconnect(1000)
@@ -798,6 +976,12 @@ class Link {
     this.pcToken = token
     if (hello.vapid) this.vapid = hello.vapid
     if (hello.seed) ls.set('seed', hello.seed)
+    this.connDev = typeof hello.dev === 'string' ? hello.dev : ''
+    if (typeof hello.dev === 'string' && hello.dev) {
+      const devs: string[] = JSON.parse(ls.get('devs') || '[]')
+      if (!devs.includes(hello.dev)) { devs.push(hello.dev); ls.set('devs', JSON.stringify(devs.slice(-10))) }
+      this.set({ nearby: this.state.nearby.filter((n) => n.dev !== hello.dev) })
+    }
     this.learnLan(hello.lan)
     this.set({ status: 'connected', via: c.kind, device: { name: hello.name, model: hello.model, android: hello.android }, seed: hello.seed || this.state.seed, pending: undefined, usbMessage: undefined })
     for (const what of ['info', 'notifs', 'media', 'threads', 'calls', 'sys']) this.send({ t: 'get', what })
@@ -1267,7 +1451,9 @@ class Link {
       if (this.conn?.open && rank[this.conn.kind] > rank[c.kind]) { c.close(); return }
       if (m.vapid) this.vapid = m.vapid
       const trusted: string[] = JSON.parse(ls.get('trusted') || '[]')
-      if (m.token === this.state.secret || trusted.includes(m.token)) this.accept(c, m)
+      const ticket = this.pairTicket && Date.now() < this.pairTicket.until && m.token === this.pairTicket.value
+      if (ticket) { this.pairTicket = undefined; this.set({ pairingWith: null }) }
+      if (ticket || m.token === this.state.secret || trusted.includes(m.token)) this.accept(c, m)
       else this.set({ pending: { name: m.name || 'Android', accept: () => this.accept(c, m), reject: () => { c.close(); this.set({ pending: undefined }) } } })
       return
     }
@@ -1275,23 +1461,6 @@ class Link {
     const s = this.state
     switch (m.t) {
       case 'pong': break
-      // ---- スマホ操作（リモート／ミラーリング） ----
-      case 'remote_state': this.set({ remote: {
-        acc: !!m.acc,
-        mirror: (['off', 'requesting', 'live', 'denied', 'error'] as const).includes(m.mirror) ? m.mirror : 'off',
-        mode: (['accessibility', 'projection'] as const).includes(m.mode) ? m.mode : '',
-        w: Number(m.w) || 0, h: Number(m.h) || 0, fps: Number(m.fps) || 0, reason: m.reason || undefined,
-      } }); break
-      case 'mirror_state': {
-        const st = (['off', 'requesting', 'live', 'denied', 'error'] as const).includes(m.state) ? m.state : 'off'
-        const mode = (['accessibility', 'projection'] as const).includes(m.mode) ? m.mode : s.remote.mode
-        this.set({ remote: { ...s.remote, mirror: st, mode, w: Number(m.w) || s.remote.w, h: Number(m.h) || s.remote.h, fps: Number(m.fps) || 0, reason: m.reason || undefined } })
-        if (st === 'denied') this.toast('スマホで画面共有が許可されませんでした')
-        else if (st === 'error' && m.reason) this.toast('画面を取得できませんでした（' + (m.reason === 'secure' ? '保護された画面' : 'ユーザー補助の画面取得') + '）')
-        break
-      }
-      case 'mirror_frame': this.onMirrorFrame(String(m.d || ''), Number(m.w) || 0, Number(m.h) || 0); break
-      case 'acc_state': this.set({ remote: { ...s.remote, acc: !!m.on } }); break
       case 'info': this.set({ info: m.info, ...(m.info?.sys ? { sys: m.info.sys } : {}) }); this.learnLan(m.info?.lan); break
       case 'sys': this.set({ sys: m.sys }); break
       case 'sys_err': this.toast(m.text || '操作できませんでした'); if (m.sys) this.set({ sys: m.sys }); break
@@ -1605,46 +1774,6 @@ class Link {
   }
 
   clearTransfers() { this.set({ transfers: this.state.transfers.filter((t) => t.state === 'active') }) }
-
-  // ---------------- スマホ操作（リモート／ミラーリング） ----------------
-  /** Latest decoded frame from the phone's MediaProjection stream. Held outside
-   *  React state on purpose: the mirror canvas paints it directly. */
-  private frameCb?: (url: string, w: number, h: number) => void
-  onFrame(cb: ((url: string, w: number, h: number) => void) | null) {
-    this.frameCb = cb || undefined
-    return () => { if (this.frameCb === cb) this.frameCb = undefined }
-  }
-  private lastFrameAt = 0
-
-  /** Ask the phone to report ユーザー補助 / ミラーリング state. */
-  remoteRefresh() { if (this.conn?.open) this.send({ t: 'get', what: 'remote' }) }
-  /** 「画面共有を開始」: by default the phone uses the popup-free accessibility
-   *  screenshot stream when ユーザー補助 is on; `mode: 'projection'` asks for the
-   *  smooth MediaProjection stream instead (that one raises Android's dialog). */
-  mirrorStart(mode?: 'projection' | 'accessibility') {
-    if (!this.conn?.open) { this.toast('スマートフォンが接続されていません'); return }
-    this.send({ t: 'mirror_start', mode: mode || '', long: 900, q: 62 })
-    this.set({ remote: { ...this.state.remote, mirror: 'requesting', reason: undefined } })
-  }
-  /** 画質・大きさ（長辺 px）と JPEG 品質を、動いているストリームにも即反映。 */
-  mirrorOptions(long: number, q: number) {
-    if (this.conn?.open) this.send({ t: 'mirror_opts', long, q })
-  }
-  mirrorStop() {
-    if (this.conn?.open) this.send({ t: 'mirror_stop' })
-    this.set({ remote: { ...this.state.remote, mirror: 'off' } })
-  }
-  /** One keyboard action from the PC (enter / backspace / tab / arrows / …). */
-  remoteKey(key: string) { if (this.conn?.open) this.send({ t: 'rm_key', key }) }
-  /** Natural-language free text for the focused field on the phone. */
-  remoteText(text: string) { if (this.conn?.open && text) this.send({ t: 'rm_text', text }) }
-
-  private onMirrorFrame(d: string, w: number, h: number) {
-    const now = Date.now()
-    if (now - this.lastFrameAt < 30) return
-    this.lastFrameAt = now
-    this.frameCb?.(d.startsWith('data:') ? d : 'data:image/jpeg;base64,' + d, w, h)
-  }
 
   // ---------------- Web Share Target (shared from this computer) ----------------
   /** The system share sheet handed content to the PWA: show the send sheet. */

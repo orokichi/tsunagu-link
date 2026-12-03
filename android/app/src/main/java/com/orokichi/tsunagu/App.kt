@@ -40,6 +40,19 @@ object Prefs {
         runCatching { WebPushStore.clearAll(c) }
     }
     fun paired(c: Context) = code(c) != null
+    /** Pairing chosen through auto-discovery: the PC's code, its one-time ticket
+     *  (exchanged for a permanent token in the PC's welcome) and its name. */
+    fun pairWith(c: Context, code: String, ticket: String, pc: String) =
+        p(c).edit().putString("code", code.uppercase()).putString("token", ticket).putString("pc", pc).apply()
+    /** Stable id of this install, sent in hello / discovery so a PC can tell a
+     *  phone it already trusts from a new one. Survives unpairing. */
+    fun devId(c: Context): String {
+        val d = c.getSharedPreferences("tsunagu_dev", Context.MODE_PRIVATE)
+        d.getString("dev", null)?.let { return it }
+        val id = java.util.UUID.randomUUID().toString().replace("-", "").take(20)
+        d.edit().putString("dev", id).apply()
+        return id
+    }
 }
 
 /**

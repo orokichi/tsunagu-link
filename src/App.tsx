@@ -3,7 +3,7 @@ import { link, APP_VERSION } from './link'
 import type { Notif, Photo, Transfer, State } from './link'
 import { applyTheme } from './theme'
 import { Icon, QuickShareIcon } from './icons'
-import Remote from './Remote'
+import { FileTypeIcon, TransferFlight } from './transfer'
 export { Icon, QuickShareIcon }
 
 /**
@@ -15,14 +15,14 @@ export { Icon, QuickShareIcon }
  *   ホーム            device status, quick controls, recent activity
  *   通知 / メッセージ / 通話          communication
  *   写真 / Quick Share / スマホのファイル / クリップボード   files
- *   スマホ操作 / 探す                 the phone itself
+ *   探す                              the phone itself
  *   設定              connection, notifications on this PC, pairing, about
  */
 
 const APK_URL = 'https://github.com/orokichi/tsunagu-link/releases/latest'
 const useLink = () => useSyncExternalStore(link.subscribe, link.get)
 
-type View = 'home' | 'notifs' | 'messages' | 'calls' | 'photos' | 'share' | 'explorer' | 'clip' | 'remote' | 'find' | 'settings'
+type View = 'home' | 'notifs' | 'messages' | 'calls' | 'photos' | 'share' | 'explorer' | 'clip' | 'find' | 'settings'
 interface NavItem { key: View; label: string; icon: string; section?: string }
 const NAV: NavItem[] = [
   { key: 'home', label: 'ホーム', icon: 'home' },
@@ -33,13 +33,12 @@ const NAV: NavItem[] = [
   { key: 'share', label: 'Quick Share', icon: 'share', section: 'ファイル' },
   { key: 'explorer', label: 'スマホのファイル', icon: 'folder_open', section: 'ファイル' },
   { key: 'clip', label: 'クリップボード', icon: 'content_paste', section: 'ファイル' },
-  { key: 'remote', label: 'スマホ操作', icon: 'cast', section: 'デバイス' },
   { key: 'find', label: '探す', icon: 'location_on', section: 'デバイス' },
 ]
 const SETTINGS: NavItem = { key: 'settings', label: '設定', icon: 'settings' }
 const ALL_VIEWS: View[] = [...NAV.map((n) => n.key), 'settings']
 // Old links and PWA shortcuts (?view=files) keep working.
-const ALIASES: Record<string, View> = { files: 'share', quickai: 'home' }
+const ALIASES: Record<string, View> = { files: 'share', quickai: 'home', remote: 'home' }
 
 /* ---------- small helpers ---------- */
 const fmtSize = (b: number) => (b < 1024 ? b + ' B' : b < 1048576 ? (b / 1024).toFixed(0) + ' KB' : b < 1073741824 ? (b / 1048576).toFixed(1) + ' MB' : (b / 1073741824).toFixed(1) + ' GB')
@@ -99,8 +98,8 @@ function Pairing() {
           <p className="muted">通知・メッセージ・通話・写真・ファイルを、この PC からそのまま扱えます。</p>
           <ol className="steps">
             <li><span>1</span><div><b>Android に Quick Link を入れる</b><a className="btn tonal" href={APK_URL} target="_blank" rel="noreferrer"><Icon n="android" />APK をダウンロード</a></div></li>
-            <li><span>2</span><div><b>アプリで「QR コードをスキャン」</b><span className="muted small">またはコードを入力して、この PC で許可します（初回のみ）</span></div></li>
-            <li><span>3</span><div><b>以後は自動で接続</b><span className="muted small">同じ Wi-Fi なら直接、外出先ではクラウド経由でつながります</span></div></li>
+            <li><span>2</span><div><b>同じ Wi-Fi でアプリを開く</b><span className="muted small">スマホが下の「近くのデバイス」に自動で表示されます。「接続」を押し、スマホで 1 回タップして許可します（QR・コードも使えます）</span></div></li>
+            <li><span>3</span><div><b>以後は自動で接続</b><span className="muted small">同じ Wi-Fi なら自動で見つけて直接、外出先ではクラウド経由でつながります</span></div></li>
           </ol>
         </div>
         <div className="pair-code">
@@ -113,7 +112,35 @@ function Pairing() {
           </>}
         </div>
       </section>
+      <section className="card"><NearbyPanel /></section>
       <section className="card"><UsbPanel /></section>
+    </div>
+  )
+}
+
+/** 自動検出: phones running Quick Link on the same Wi-Fi, found without a code. */
+function NearbyPanel() {
+  const s = useLink()
+  const p = s.pairingWith
+  return (
+    <div className="nearby">
+      <header className="card-h"><h2 className="title-m"><Icon n="wifi_find" />近くのデバイス</h2>
+        <span className={'chip sm' + (s.discovery === 'on' ? ' ok' : '')}><Icon n={s.discovery === 'on' ? 'radar' : 'sync'} />
+          {s.discovery === 'on' ? '同じ Wi-Fi を検索中' : s.discovery === 'starting' ? '準備中…' : s.discovery === 'unsupported' ? '非対応のブラウザ' : '自動検出は使えません'}</span>
+        <button className="icon-btn sm" aria-label="もう一度探す" title="もう一度探す" onClick={() => link.lobbyKick(true)}><Icon n="refresh" /></button>
+      </header>
+      {p && <Notice icon="touch_app" tone="primary" title={`${p.name} で「接続」をタップしてください`} text="スマホに確認の通知が表示されています。許可すると自動でつながります。">
+        <button className="btn text" onClick={() => link.cancelPairNearby()}>キャンセル</button></Notice>}
+      <div className="list">
+        {s.nearby.filter((d) => d.role === 'phone').map((d) => (
+          <div key={d.id} className="row-item">
+            <Avatar icon="smartphone" tone="primary" />
+            <div className="row-body"><b className="ellipsis">{d.name}</b><span className="muted small ellipsis">{d.model || 'Android'} · Quick Link</span></div>
+            <button className="btn filled" disabled={!!p} onClick={() => link.pairNearby(d.id)}><Icon n="link" />接続</button>
+          </div>
+        ))}
+        {!s.nearby.some((d) => d.role === 'phone') && <p className="muted small pad">同じ Wi-Fi でスマホの Quick Link アプリ（v1.7.0 以降）を開くと、ここに表示されます。ペアリング済みのスマホは自動で再接続します。</p>}
+      </div>
     </div>
   )
 }
@@ -246,9 +273,8 @@ function Home({ go }: { go: (v: View) => void }) {
           {i && <Stat icon="hard_drive" label="空き容量" value={`${fmtSize(i.storageFree)} / ${fmtSize(i.storageTotal)}`} meter={1 - i.storageFree / Math.max(1, i.storageTotal)} />}
           <div className="action-row">
             <RingButton />
-            <label className="btn tonal"><QuickShareIcon size={18} ring={false} />ファイルを送る<input type="file" multiple hidden onChange={(e) => { if (e.target.files?.length) { link.sendFiles(e.target.files); go('share') } e.target.value = '' }} /></label>
+            <label className="btn tonal"><QuickShareIcon size={18} />ファイルを送る<input type="file" multiple hidden onChange={(e) => { if (e.target.files?.length) { link.sendFiles(e.target.files); go('share') } e.target.value = '' }} /></label>
             <button className="btn tonal" onClick={() => link.pushClipboard(true)}><Icon n="content_paste_go" />クリップボードを送る</button>
-            <button className="btn tonal" onClick={() => go('remote')}><Icon n="cast" />画面を表示</button>
           </div>
           <form className="field-row" onSubmit={(e) => { e.preventDefault(); if (url) { link.send({ t: 'open_url', url: /^https?:/.test(url) ? url : 'https://' + url }); setUrl(''); link.toast('スマホでリンクを開きました') } }}>
             <Icon n="link" /><input placeholder="スマホで開くリンク" value={url} onChange={(e) => setUrl(e.target.value)} />
@@ -536,7 +562,7 @@ function Photos() {
 function TransferRow({ t }: { t: Transfer }) {
   return (
     <div className="row-item">
-      <Avatar icon={t.dir === 'in' ? 'download' : 'upload'} tone={t.dir === 'in' ? 'primary' : ''} />
+      <span className="ftype-wrap"><FileTypeIcon name={t.name} mime={t.mime} size={40} /><span className={'ft-dir' + (t.dir === 'in' ? ' in' : '')}><Icon n={t.dir === 'in' ? 'south_west' : 'north_east'} /></span></span>
       <div className="row-body"><div className="row-line"><b className="ellipsis">{t.name}</b><span className="muted small push">{t.state === 'error' ? '失敗' : t.state === 'done' ? fmtSize(t.size) : `${Math.round((t.done / Math.max(t.size, 1)) * 100)}%`}</span></div>
         {t.state === 'active' ? <Progress value={t.done / Math.max(t.size, 1)} /> : <span className="muted small">{t.dir === 'in' ? 'スマホ → PC' : 'PC → スマホ（ダウンロード/Tsunagu）'}</span>}</div>
       {t.url && <a className="icon-btn" href={t.url} download={t.name} title="保存"><Icon n="save" /></a>}
@@ -566,11 +592,11 @@ function Share() {
             <header className="card-h"><h2 className="title-m">テキストとファイルを送る</h2></header>
             <textarea rows={3} placeholder="スマホに送るテキストや URL" value={text} onChange={(e) => setText(e.target.value)} />
             {!!picked.length && <div className="chips">{picked.map((f, i) => (
-              <span key={i} className="chip"><Icon n="description" />{f.name}<button type="button" className="chip-x" aria-label="外す" onClick={() => setPicked(picked.filter((_, j) => j !== i))}><Icon n="close" /></button></span>
+              <span key={i} className="chip"><FileTypeIcon name={f.name} mime={f.type} size={18} />{f.name}<button type="button" className="chip-x" aria-label="外す" onClick={() => setPicked(picked.filter((_, j) => j !== i))}><Icon n="close" /></button></span>
             ))}</div>}
             <div className="action-row end">
               <label className="btn text"><Icon n="attach_file" />ファイルを添付<input type="file" multiple hidden onChange={(e) => { if (e.target.files?.length) setPicked([...picked, ...Array.from(e.target.files)]); e.target.value = '' }} /></label>
-              <button className="btn filled" disabled={!picked.length && !text.trim()} onClick={() => { link.sendToPhone(picked, text); setPicked([]); setText('') }}><QuickShareIcon size={18} ring={false} />送信</button>
+              <button className="btn filled" disabled={!picked.length && !text.trim()} onClick={() => { link.sendToPhone(picked, text); setPicked([]); setText('') }}><QuickShareIcon size={18} />送信</button>
             </div>
             <p className="muted small">テキストはスマホのクリップボードに入ります。接続していないときは、つながった時点で送ります。スマホからは、共有メニューの「PC に送る」で送れます。</p>
           </section>
@@ -597,7 +623,7 @@ function ShareSheet() {
       <div className="dialog" onClick={(ev) => ev.stopPropagation()} role="dialog" aria-label="共有された内容をスマートフォンに送信">
         <div className="dialog-head"><QuickShareIcon size={28} /><h2 className="title-m">スマートフォンに送信</h2><button className="icon-btn" aria-label="閉じる" onClick={() => link.closeShare()}><Icon n="close" /></button></div>
         {count > 0 && <div className="list">{e.files.map((f) => (
-          <div key={f.key} className="row-item"><Avatar icon={/^image\//.test(f.type) ? 'image' : /^video\//.test(f.type) ? 'movie' : 'description'} /><div className="row-body"><b className="ellipsis">{f.name}</b><span className="small muted">{fmtSize(f.size)}</span></div></div>
+          <div key={f.key} className="row-item"><FileTypeIcon name={f.name} mime={f.type} size={40} /><div className="row-body"><b className="ellipsis">{f.name}</b><span className="small muted">{fmtSize(f.size)}</span></div></div>
         ))}</div>}
         {text && <div className="quote">{text}</div>}
         {!text && !count && e.title && <div className="quote">{e.title}</div>}
@@ -763,6 +789,12 @@ function Settings() {
           <Avatar icon={viaIcon(s.via)} tone={s.via ? 'primary' : ''} />
           <div className="row-body"><b>{connected ? `${s.device?.name} と接続中` : 'スマートフォンと未接続'}</b><span className="muted small">{viaLabel(s.via)}{s.latency != null && connected ? ` · 応答 ${s.latency} ms` : ''}</span></div>
         </div>
+        <div className="row-item">
+          <Avatar icon="wifi_find" tone={s.discovery === 'on' ? 'primary' : ''} />
+          <div className="row-body"><b>自動検出</b><span className="muted small">{s.discovery === 'on' ? '同じ Wi-Fi の Quick Link アプリを自動で見つけ、ペアリング済みのスマホには自動で再接続します' : s.discovery === 'starting' ? '準備中…' : 'いまは使えません（オフライン、またはブラウザが非対応）'}</span></div>
+          <button className="btn text" onClick={() => link.lobbyKick(true)}><Icon n="refresh" />再検索</button>
+        </div>
+        {!connected && <NearbyPanel />}
         <div className="radio-list" role="radiogroup" aria-label="接続方法">
           {([['auto', '自動（おすすめ）', '同じ Wi-Fi では直接、使えないときはクラウド経由'], ['cloud', 'クラウドのみ', '常にインターネット経由（LAN は使いません）']] as const).map(([k, l, d]) => (
             <button key={k} role="radio" aria-checked={s.mode === k} className={'radio-row' + (s.mode === k ? ' on' : '')} onClick={() => link.setMode(k)}>
@@ -928,11 +960,11 @@ export default function App() {
     !connected ? <Pairing /> :
     view === 'home' ? <Home go={go} /> : view === 'notifs' ? <Notifs /> : view === 'messages' ? <Messages open={thread} /> :
     view === 'calls' ? <Calls /> : view === 'photos' ? <Photos /> : view === 'share' ? <Share /> :
-    view === 'explorer' ? <Explorer /> : view === 'find' ? <Find /> : view === 'clip' ? <Clipboard /> : <Remote />
+    view === 'explorer' ? <Explorer /> : view === 'find' ? <Find /> : view === 'clip' ? <Clipboard /> : <Find />
   const navButton = (n: NavItem) => (
     <button key={n.key} className={'nav-item' + (view === n.key ? ' on' : '')} disabled={!connected && n.key !== 'settings'} aria-current={view === n.key ? 'page' : undefined}
       title={n.label} onClick={() => go(n.key)}>
-      <Icon n={n.icon} fill={view === n.key} /><span className="nav-label">{n.label}</span>
+      {n.key === 'share' ? <QuickShareIcon size={20} className="nav-qs" /> : <Icon n={n.icon} fill={view === n.key} />}<span className="nav-label">{n.label}</span>
       {badges[n.key] ? <em className="nav-badge">{badges[n.key]! > 99 ? '99+' : badges[n.key]}</em> : null}
     </button>
   )
@@ -968,7 +1000,7 @@ export default function App() {
       </main>
 
       {s.pending && <div className="scrim"><div className="dialog"><div className="dialog-head"><Icon n="phonelink_lock" /><h2 className="title-m">{s.pending.name} が接続しようとしています</h2></div>
-        <p className="muted">コードを入力して接続したデバイスです。許可すると、次回からは自動で接続します。</p>
+        <p className="muted">スマホのアプリから、この PC への接続が求められています。心当たりがあれば許可してください。許可すると、次回からは同じ Wi-Fi で自動的に接続します。</p>
         <div className="dialog-actions"><button className="btn text" onClick={s.pending.reject}>拒否</button><button className="btn filled" onClick={s.pending.accept}>許可</button></div></div></div>}
       {s.ringing && <div className="scrim" onClick={() => link.stopRing()}><div className="dialog center"><Icon n="ring_volume" fill className="big-icon ringing" /><h2 className="title-l">{s.device?.name || 'スマホ'} から呼び出し中</h2><p className="muted">この PC はここにあります</p><button className="btn filled" onClick={() => link.stopRing()}><Icon n="stop" fill />停止</button></div></div>}
       {s.inbox && <div className="scrim" onClick={() => link.clearInbox()}><div className="dialog" onClick={(e) => e.stopPropagation()}><div className="dialog-head"><Icon n="sms" /><h2 className="title-m">{s.device?.name || 'スマホ'} からのテキスト</h2></div>
@@ -978,6 +1010,7 @@ export default function App() {
           <button className="btn filled" onClick={() => { const t = s.inbox!.text; navigator.clipboard.writeText(t).then(() => link.toast('コピーしました')).catch(() => {}); link.clearInbox() }}><Icon n="content_copy" />コピー</button></div></div></div>}
       {drag && <div className="drop-overlay"><QuickShareIcon size={56} /><b>ドロップして{s.device ? `${s.device.name} に送信` : 'スマホに送信'}</b></div>}
       <ShareSheet />
+      <TransferFlight transfers={s.transfers} phoneName={s.device?.name || 'スマートフォン'} onOpen={() => { if (connected) go('share') }} />
       <div className="toasts" aria-live="polite">{s.toasts.map((t) => <div key={t.id} className="toast">{t.text}{t.action && <button onClick={t.action.run}>{t.action.label}</button>}</div>)}</div>
     </div>
   )
