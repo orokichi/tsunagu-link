@@ -138,6 +138,12 @@ class LinkService : Service() {
             // The LAN address may have changed with the network: push fresh info
             // (which carries the current LAN endpoints) to the connected PC.
             if (connected()) scope.launch { delay(800); sendInfo() }
+            // 「Wi-Fi を優先」: mobile data appearing / disappearing changes whether
+            // an internet-less Wi-Fi should carry the link (relay fallback).
+            scope.launch { delay(1500); runCatching { WifiForce.recheck(this@LinkService) } }
+        }
+        override fun onLost(network: Network) {
+            scope.launch { delay(1500); runCatching { WifiForce.recheck(this@LinkService) } }
         }
     }
     private val lobbyRestart = Runnable { lobbyStart() }
@@ -194,7 +200,7 @@ class LinkService : Service() {
 
     fun connected() = _status.value == "connected"
 
-    // ---- 「Wi-Fi を強制」 ----
+    // ---- 「Wi-Fi を優先」 ----
     /** The process was bound to / released from the Wi-Fi network: every socket
      *  the WebView had may be on the wrong network now, so redial and rejoin the
      *  lobby of this network, and tell the PC (which then tries the LAN route). */
@@ -255,7 +261,7 @@ class LinkService : Service() {
         instance = this
         features = Features(this)
         startFg()
-        // 「Wi-Fi を強制」: request / bind the Wi-Fi network before the WebView opens its sockets.
+        // 「Wi-Fi を優先」: request / bind the Wi-Fi network before the WebView opens its sockets.
         runCatching { WifiForce.init(this) }
         createWeb()
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(net)
@@ -828,7 +834,7 @@ class LinkService : Service() {
             }
             // ---- the PC describes itself / reports its ring state ----
             "pc_info" -> _pc.value = m.optJSONObject("info")
-            // 「Wi-Fi を強制」 from the PC (its switch, or its saved value on connect).
+            // 「Wi-Fi を優先」 from the PC (its switch, or its saved value on connect).
             "wifi_force" -> {
                 val on = m.optBoolean("on")
                 val at = m.optLong("at", System.currentTimeMillis())
@@ -1097,7 +1103,7 @@ class LinkService : Service() {
         toast("スマホに保存しました: ${t?.name ?: ""}")
     }
 
-    suspend fun sendUri(uri: Uri) = withContext(Dispatchers.IO) {
+    suspend fun sendUri(uri: Uri, src: String? = null) = withContext(Dispatchers.IO) {
         if (!connected()) return@withContext
         var name = "file"; var size = 0L
         runCatching {
@@ -1106,20 +1112,23 @@ class LinkService : Service() {
             }
         }
         val mime = contentResolver.getType(uri) ?: "application/octet-stream"
-        sendStream(name, size, mime) { contentResolver.openInputStream(uri) }
+        sendStream(name, size, mime, src) { contentResolver.openInputStream(uri) }
     }
 
     /** Explorer download: stream a storage file to the PC (same chunk protocol). */
-    suspend fun sendFile(f: java.io.File) = withContext(Dispatchers.IO) {
+    suspend fun sendFile(f: java.io.File, src: String? = null, mime: String? = null) = withContext(Dispatchers.IO) {
         if (!connected()) return@withContext
-        sendStream(f.name, f.length(), Explorer.mimeOf(f)) { java.io.FileInputStream(f) }
+        sendStream(f.name, f.length(), mime ?: Explorer.mimeOf(f), src) { java.io.FileInputStream(f) }
     }
 
-    private suspend fun sendStream(name: String, size: Long, mime: String, open: () -> java.io.InputStream?) {
+    /** `src`: how the send started ("gesture" = 4-finger swipe-up), shown on the PC. */
+    private suspend fun sendStream(name: String, size: Long, mime: String, src: String? = null, open: () -> java.io.InputStream?) {
         val id = java.util.UUID.randomUUID().toString().take(12)
         var t = Transfer(id, name, size, 0, false, "active", mime = mime)
         updateTransfer(t)
-        if (!sendAwait(msg("file_start", "id" to id, "name" to name, "size" to size, "mime" to mime))) { updateTransfer(t.copy(state = "error")); return }
+        val start = msg("file_start", "id" to id, "name" to name, "size" to size, "mime" to mime)
+        if (src != null) start.put("src", src)
+        if (!sendAwait(start)) { updateTransfer(t.copy(state = "error")); return }
         val ok = runCatching {
             open()!!.use { input ->
                 val buf = ByteArray(48 * 1024); var n: Int; var i = 0

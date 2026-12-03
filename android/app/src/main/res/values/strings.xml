@@ -2,4 +2,6 @@
     <string name="app_name">Quick Link</string>
     <string name="share_label">PC に送る</string>
     <string name="tile_label">クリップボードを PC へ</string>
+    <string name="gesture_service_label">Quick Link（ジェスチャーで送信）</string>
+    <string name="gesture_service_desc">写真アプリやファイルアプリで画像・ファイルを開いているときに、4 本の指で画面の下から上へスワイプすると、そのファイルを接続中の PC に送ります。\n\nこのサービスは、前面のアプリの名前（パッケージ名）だけを確認し、対応アプリ（Google フォト・Files by Google・ファイル・Galaxy ギャラリー など）で画面のロックが解除されているときだけ、画面下部の細い帯で指の本数を判定します。帯での普通の操作は、指を離したあとにそのままアプリへ渡します。\n\n開いているファイルを特定するため、ジェスチャーをした瞬間にだけ画面の内容（ファイル名）を読み取り、ファイル名が見つからないときは表示中の画面を撮影して送ります。内容を保存・記録したり、ほかの目的に使ったりすることはありません。スマホの遠隔操作の機能はありません。</string>
 </resources>

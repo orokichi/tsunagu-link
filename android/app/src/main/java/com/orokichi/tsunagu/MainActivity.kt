@@ -374,7 +374,6 @@ fun HomeScreen(onUnpair: () -> Unit) {
             val primary: @Composable ColumnScope.() -> Unit = {
                 SectionTitle("接続")
                 StatusHero(connected, via)
-                WifiForceCard(connected, via)
                 val nearby by LinkService.nearby.collectAsState()
                 AnimatedVisibility(!connected && nearby.isNotEmpty()) {
                     NearbyCard("ほかの PC が見つかりました", "")
@@ -388,6 +387,10 @@ fun HomeScreen(onUnpair: () -> Unit) {
             }
             val secondary: @Composable ColumnScope.() -> Unit = {
                 PermissionsSection(tick, request = { req.launch(it) })
+                SectionTitle("ジェスチャーで送信", "写真やファイルを開いて、4 本の指で下から上へ")
+                GestureCard(tick)
+                SectionTitle("詳細")
+                DetailsCard(connected, via)
                 SectionTitle("ヘルプ")
                 TipsCard()
                 val ver = remember { runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() }
@@ -514,63 +517,90 @@ fun transportLabel(via: String, w: WifiState): String = when (via) {
 }
 
 /**
- * 「Wi-Fi を強制」: keep this app on Wi-Fi (never mobile data) and prefer the
- * direct LAN route to the PC. Android does not let apps switch Wi-Fi on, so
- * when it is off the system Wi-Fi panel opens instead.
+ * 詳細: 「Wi-Fi を優先」 is the standard connection method since v1.9 (on unless
+ * turned off here). Kept quiet on purpose; the route shows in the status card.
  */
 @Composable
-fun WifiForceCard(connected: Boolean, via: String) {
+fun DetailsCard(connected: Boolean, via: String) {
     val ctx = LocalContext.current
     val w by WifiForce.state.collectAsState()
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { WifiForce.refresh(ctx.applicationContext) }
     val cs = MaterialTheme.colorScheme
-    val on = w.force
-    val container by androidx.compose.animation.animateColorAsState(if (on) cs.secondaryContainer else cs.surfaceContainerLowest, label = "wfc")
-    val badgeRot by androidx.compose.animation.core.animateFloatAsState(if (on) 45f else 0f,
-        androidx.compose.animation.core.spring(dampingRatio = 0.5f, stiffness = 300f), label = "wfr")
-    Card(shape = RoundedCornerShape(32.dp), colors = CardDefaults.cardColors(containerColor = container), modifier = Modifier.fillMaxWidth().animateContentSize()) {
-        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
-                    // Shape morph: circle ↔ cookie, spinning into place on a spring.
-                    AnimatedContent(on, transitionSpec = { scaleIn(initialScale = 0.6f) togetherWith scaleOut(targetScale = 0.6f) }, label = "wfs") { f ->
-                        Box(Modifier.fillMaxSize().rotate(badgeRot).clip(if (f) MaterialShapes.Cookie7Sided.toShape() else CircleShape)
-                            .background(if (f) cs.primary else cs.surfaceContainerHighest))
-                    }
-                    Icon(if (on) Icons.Rounded.WifiLock else Icons.Rounded.Wifi, null, tint = if (on) cs.onPrimary else cs.onSurfaceVariant)
-                }
-                Column(Modifier.weight(1f)) {
-                    Text("Wi-Fi を強制", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+    Card(shape = RoundedCornerShape(32.dp), colors = CardDefaults.cardColors(containerColor = cs.surfaceContainerLowest), modifier = Modifier.fillMaxWidth().animateContentSize()) {
+        Column(Modifier.padding(vertical = 8.dp)) {
+            ListItem(
+                leadingContent = { Icon(Icons.Rounded.Wifi, null, tint = cs.onSurfaceVariant) },
+                headlineContent = { Text("Wi-Fi を優先（標準）", fontWeight = FontWeight.SemiBold) },
+                supportingContent = {
                     Text(
                         when {
-                            !on -> if (connected) "いまの経路: ${transportLabel(via, w)}" else "オンにすると Wi-Fi だけで PC とつなぎます"
-                            !w.enabled -> "Wi-Fi がオフです。パネルからオンにしてください"
-                            !w.connected -> "Wi-Fi に未接続です。PC と同じ Wi-Fi を選んでください"
-                            via == "lan" -> "Wi-Fi の LAN で PC と直接接続中（モバイル通信は使っていません）"
-                            w.bound -> "通信を Wi-Fi に固定しました。いまは ${if (connected) transportLabel(via, w) else "接続待ち"}"
-                            else -> "Wi-Fi に切り替えています…"
+                            !w.force -> "オフ: Android の既定のネットワークを使います"
+                            !w.enabled -> "Wi-Fi がオフのため、中継（モバイル通信）でつないでいます"
+                            connected && via == "lan" -> "同じ Wi-Fi の PC と直接接続しています"
+                            else -> "通信を Wi-Fi に固定し、同じ Wi-Fi の PC とは直接つなぎます。直接つながらないときは中継に切り替えます"
+                        }
+                    )
+                },
+                trailingContent = {
+                    Switch(checked = w.force, onCheckedChange = { WifiForce.set(ctx.applicationContext, it, fromUser = true); LinkService.instance?.sendWifiState() })
+                },
+                colors = ListItemDefaults.colors(containerColor = cs.surfaceContainerLowest),
+            )
+            if (w.force && !w.enabled) TextButton(onClick = { runCatching { ctx.startActivity(WifiForce.panelIntent()) } }, modifier = Modifier.padding(start = 12.dp)) {
+                Text("Wi-Fi のパネルを開く")
+            }
+        }
+    }
+}
+
+/**
+ * ジェスチャーで送信: what it does, the accessibility permission (a new, minimal
+ * service — not the phone remote control removed in v1.7.0), and its switch.
+ */
+@Composable
+fun GestureCard(tick: Int) {
+    val ctx = LocalContext.current
+    val cs = MaterialTheme.colorScheme
+    val serviceOn = remember(tick) { GestureSend.serviceOn(ctx) }
+    var on by remember(tick) { mutableStateOf(GestureSend.enabled(ctx)) }
+    val ready = serviceOn && on
+    Card(shape = RoundedCornerShape(32.dp), colors = CardDefaults.cardColors(containerColor = if (ready) cs.primaryContainer else cs.surfaceContainerLowest),
+        modifier = Modifier.fillMaxWidth().animateContentSize()) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                Box(Modifier.size(48.dp).clip(if (ready) MaterialShapes.Cookie9Sided.toShape() else CircleShape)
+                    .background(if (ready) cs.primary else cs.surfaceContainerHigh), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Rounded.Gesture, null, tint = if (ready) cs.onPrimary else cs.onSurfaceVariant)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text("4 本指で上にスワイプして送信", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(
+                        when {
+                            !serviceOn -> "ユーザー補助の許可が必要です"
+                            !on -> "オフ"
+                            else -> "オン: 対応アプリで使えます"
                         },
-                        style = MaterialTheme.typography.bodyMedium, color = if (on) cs.onSecondaryContainer else cs.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyMedium, color = if (ready) cs.onPrimaryContainer else cs.onSurfaceVariant,
                     )
                 }
-                Switch(
-                    checked = on, onCheckedChange = { WifiForce.set(ctx.applicationContext, it); LinkService.instance?.sendWifiState() },
-                    thumbContent = { Icon(if (on) Icons.Rounded.Check else Icons.Rounded.Close, null, Modifier.size(SwitchDefaults.IconSize)) },
-                )
+                if (serviceOn) Switch(checked = on, onCheckedChange = { on = it; GestureSend.setEnabled(ctx, it) })
             }
-            if (on || connected) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (connected) InfoPill(if (via == "lan") Icons.Rounded.Wifi else if (via == "usb") Icons.Rounded.Usb else Icons.Rounded.Cloud, transportLabel(via, w), highlight = via == "lan")
-                InfoPill(if (!w.enabled) Icons.Rounded.WifiOff else Icons.Rounded.Wifi, if (!w.enabled) "Wi-Fi オフ" else if (w.connected) "Wi-Fi 接続中" else "Wi-Fi 未接続")
-                if (on && w.bound) InfoPill(Icons.Rounded.Lock, "Wi-Fi に固定", highlight = true)
-                if (on && w.bound && !w.internet) InfoPill(Icons.Rounded.SignalWifiOff, "インターネットなし（LAN のみ）")
-            }
-            AnimatedVisibility(on && (!w.enabled || !w.connected)) {
-                FilledTonalButton(onClick = { runCatching { ctx.startActivity(WifiForce.panelIntent()) } }, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth().height(52.dp)) {
-                    Icon(Icons.Rounded.Wifi, null); Spacer(Modifier.width(8.dp)); Text("Wi-Fi のパネルを開く")
+            Text("写真アプリやファイルアプリで画像・ファイルを開き、画面の下のほう（ナビゲーションバーのすぐ上）に 4 本の指を置いて上へスワイプします。カードが指について上がり、離すと PC に飛んでいきます。途中で戻すとキャンセルです。",
+                style = MaterialTheme.typography.bodyMedium, color = if (ready) cs.onPrimaryContainer else cs.onSurface)
+            Text("対応アプリ: ${GestureSend.viewerNames()}", style = MaterialTheme.typography.bodySmall, color = if (ready) cs.onPrimaryContainer else cs.onSurfaceVariant)
+            Text("プライバシー: 使うのは前面のアプリ名だけで、対応アプリで画面のロックが解除されているときだけ反応します。ジェスチャーをした瞬間にだけファイル名を読み取り（見つからないときは表示中の画面を撮影して送信）、内容の保存・記録はしません。スマホの遠隔操作の機能はありません。",
+                style = MaterialTheme.typography.bodySmall, color = if (ready) cs.onPrimaryContainer else cs.onSurfaceVariant)
+            if (!serviceOn) {
+                Button(onClick = { GestureSend.openSettings(ctx) }, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth().height(52.dp)) {
+                    Icon(Icons.Rounded.Accessibility, null); Spacer(Modifier.width(8.dp)); Text("ユーザー補助で許可")
                 }
+                Text("「ユーザー補助」→「Quick Link（ジェスチャーで送信）」をオンにしてください。グレー表示で選べないときは、アプリ情報の右上メニュー（︙）→「制限付き設定を許可」を選んでから、もう一度お試しください。",
+                    style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                TextButton(onClick = { ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}"))) }) { Text("アプリ情報を開く") }
+            } else {
+                Text("画面下部の細い帯（ナビゲーションバーのすぐ上）で指の本数を判定するため、対応アプリではこの帯での 1 本指の操作が指を離したあとに実行されます。",
+                    style = MaterialTheme.typography.bodySmall, color = if (ready) cs.onPrimaryContainer else cs.onSurfaceVariant)
             }
-            if (on) Text("Android ではアプリが Wi-Fi を自動でオンにできないため、オフのときはパネルを表示します。オンのときは Quick Link の通信を Wi-Fi に固定し（モバイル通信に切り替わりません）、同じ Wi-Fi の PC とは直接つなぎます。Wi-Fi にインターネットがないと中継は使えません。",
-                style = MaterialTheme.typography.bodySmall, color = cs.onSecondaryContainer.copy(alpha = 0.8f))
         }
     }
 }

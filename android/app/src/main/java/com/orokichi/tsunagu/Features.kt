@@ -103,7 +103,7 @@ class Features(private val ctx: Context) {
         val level = b?.let { it.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) * 100 / it.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1) } ?: 0
         val plugged = (b?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
         val cm = ctx.getSystemService(ConnectivityManager::class.java)
-        // 「Wi-Fi を強制」: the bound Wi-Fi network is the one this app's traffic uses.
+        // 「Wi-Fi を優先」: the bound Wi-Fi network is the one this app's traffic uses.
         val caps = cm.getNetworkCapabilities(WifiForce.network ?: cm.activeNetwork)
         val net = when {
             caps == null -> "オフライン"

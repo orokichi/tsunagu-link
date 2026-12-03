@@ -294,7 +294,7 @@ export function TransferFlight({ transfers, phoneName, onOpen }: { transfers: Tr
         ))}
       </div>}
       <div className="tf-foot">
-        {current ? <><FileTypeIcon name={current.name} mime={current.mime} size={22} /><span className="ellipsis small">{current.name}</span></> : <span className="small muted">{finishedCount} 件 完了{errors ? ` · ${errors} 件 失敗` : ''}</span>}
+        {current ? <><FileTypeIcon name={current.name} mime={current.mime} size={22} /><span className="ellipsis small">{current.name}</span>{current.src === 'gesture' && <span className="chip sm"><Icon n="swipe_up" />ジェスチャーで送信</span>}</> : <span className="small muted">{finishedCount} 件 完了{errors ? ` · ${errors} 件 失敗` : ''}</span>}
         <span className="small muted push">{list.length > 1 ? `${Math.min(finishedCount + 1, list.length)} / ${list.length}` : ''}</span>
       </div>
       <div className="progress"><i style={{ width: pct + '%' }} /></div>

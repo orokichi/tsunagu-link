@@ -8,6 +8,8 @@ import android.os.SystemClock
 import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.VibrationEffect.Composition.PRIMITIVE_CLICK
+import android.os.VibrationEffect.Composition.PRIMITIVE_LOW_TICK
+import android.os.VibrationEffect.Composition.PRIMITIVE_QUICK_RISE
 import android.os.VibrationEffect.Composition.PRIMITIVE_THUD
 import android.os.VibrationEffect.Composition.PRIMITIVE_TICK
 import android.os.VibratorManager
@@ -56,8 +58,13 @@ object Haptics {
     fun error(c: Context) = play(c, "error")
     /** A received file card touching down (the drop-in animation's landing). */
     fun land(c: Context) = play(c, "land")
+    /** ジェスチャーで送信: fingers down (grab), crossing the send threshold, release → fly off, spring back. */
+    fun grab(c: Context) = play(c, "grab", touch = true)
+    fun threshold(c: Context) = play(c, "threshold", touch = true)
+    fun launch(c: Context) = play(c, "launch", touch = true)
+    fun cancel(c: Context) = play(c, "cancel", touch = true)
 
-    private fun play(c: Context, kind: String) {
+    private fun play(c: Context, kind: String, touch: Boolean = false) {
         val now = SystemClock.uptimeMillis()
         if (kind == "file" && now - lastTick < 140) return
         lastTick = now
@@ -82,10 +89,25 @@ object Haptics {
                     .compose() else if (rich) VibrationEffect.startComposition()
                     .addPrimitive(PRIMITIVE_CLICK, 0.6f)
                     .compose() else VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK)
+                "grab" -> if (rich) VibrationEffect.startComposition()
+                    .addPrimitive(PRIMITIVE_TICK, 0.6f)
+                    .compose() else VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK)
+                "threshold" -> if (rich) VibrationEffect.startComposition()
+                    .addPrimitive(PRIMITIVE_CLICK, 0.5f)
+                    .compose() else VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK)
+                "launch" -> if (v.areAllPrimitivesSupported(PRIMITIVE_QUICK_RISE, PRIMITIVE_CLICK)) VibrationEffect.startComposition()
+                    .addPrimitive(PRIMITIVE_QUICK_RISE, 0.7f)
+                    .addPrimitive(PRIMITIVE_CLICK, 1f, 40)
+                    .compose() else if (rich) VibrationEffect.startComposition()
+                    .addPrimitive(PRIMITIVE_CLICK, 1f)
+                    .compose() else VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK)
+                "cancel" -> if (v.areAllPrimitivesSupported(PRIMITIVE_LOW_TICK)) VibrationEffect.startComposition()
+                    .addPrimitive(PRIMITIVE_LOW_TICK, 0.8f)
+                    .compose() else VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK)
                 else -> VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK)
             }
             if (Build.VERSION.SDK_INT >= 33) {
-                val usage = if (LinkService.appVisible) VibrationAttributes.USAGE_TOUCH else VibrationAttributes.USAGE_NOTIFICATION
+                val usage = if (touch || LinkService.appVisible) VibrationAttributes.USAGE_TOUCH else VibrationAttributes.USAGE_NOTIFICATION
                 v.vibrate(effect, VibrationAttributes.createForUsage(usage))
             } else {
                 v.vibrate(effect)

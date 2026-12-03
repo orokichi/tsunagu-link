@@ -4,7 +4,7 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <!-- 「Wi-Fi を強制」: request / bind the Wi-Fi network, read whether Wi-Fi is on -->
+    <!-- 「Wi-Fi を優先」 (standard): request / bind the Wi-Fi network, read whether Wi-Fi is on -->
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -98,6 +98,14 @@
         <service android:name=".ClipTile" android:exported="true" android:label="@string/tile_label"
             android:icon="@drawable/ic_stat" android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE" /></intent-filter>
+        </service>
+
+        <!-- ジェスチャーで送信 (v1.9): a minimal accessibility service for the 4-finger
+             swipe-up in photo / file viewers. Not the removed phone remote control. -->
+        <service android:name=".GestureService" android:exported="true" android:label="@string/gesture_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter>
+            <meta-data android:name="android.accessibilityservice" android:resource="@xml/gesture_service" />
         </service>
 
         <receiver android:name=".BootReceiver" android:exported="true">

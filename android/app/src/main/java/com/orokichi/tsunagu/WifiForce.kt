@@ -17,9 +17,9 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
-/** 「Wi-Fi を強制」 as shown in the app and reported to the PC (`wifi_state`). */
+/** 「Wi-Fi を優先」 (formerly 「Wi-Fi を強制」) as shown in the app and reported to the PC (`wifi_state`). */
 data class WifiState(
-    /** The setting is on. */
+    /** The setting is on (the standard since v1.9). */
     val force: Boolean = false,
     /** The Wi-Fi radio is switched on. */
     val enabled: Boolean = false,
@@ -34,7 +34,18 @@ data class WifiState(
 )
 
 /**
- * 「Wi-Fi を強制」: keep the link on Wi-Fi and on the direct LAN route.
+ * 「Wi-Fi を優先」: the standard connection method since v1.9 (formerly the
+ * opt-in 「Wi-Fi を強制」). Keeps the link on Wi-Fi and on the direct LAN route,
+ * and still falls back to the relay when the direct route is not possible.
+ *
+ * Binding rule (so the relay fallback keeps working): the process is bound to
+ * the Wi-Fi network when that network reaches the internet (validated), or when
+ * no other network does. A Wi-Fi without internet while mobile data is up is
+ * not bound: the relay then runs over mobile data, and the direct LAN route
+ * still works because WebRTC gathers candidates on every interface.
+ *
+ * The Wi-Fi panel is no longer opened on its own: only when the user turns the
+ * setting on in the app, or asks for it from the PC.
  *
  * Since Android 10 an app may not switch Wi-Fi on (WifiManager.setWifiEnabled is
  * a no-op), so when the radio is off the system Wi-Fi panel
@@ -57,14 +68,18 @@ object WifiForce {
     /** Shown by the overlay: Wi-Fi is off and the user should switch it on. */
     private val _prompt = MutableStateFlow(false)
     val prompt: StateFlow<Boolean> = _prompt
+    /** The network this process is bound to (null = Android's default network). */
     @Volatile var network: Network? = null
         private set
+    /** The Wi-Fi network the request is holding (bound or not, see rebind). */
+    @Volatile private var wifi: Network? = null
     private var callback: ConnectivityManager.NetworkCallback? = null
     private var receiver: BroadcastReceiver? = null
 
     private fun p(c: Context) = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-    fun enabled(c: Context): Boolean = p(c).getBoolean("force", false)
-    fun changedAt(c: Context): Long = p(c).getLong("at", 0L)
+    /** On unless the user turned it off (new keys: the v1.8 opt-in value does not carry over). */
+    fun enabled(c: Context): Boolean = p(c).getBoolean("prefer", true)
+    fun changedAt(c: Context): Long = p(c).getLong("prefer_at", 0L)
 
     /** Follow the saved setting (the link service starts). */
     fun init(c: Context) = apply(c.applicationContext, openPanelIfOff = false)
@@ -76,21 +91,22 @@ object WifiForce {
         val cm = app.getSystemService(ConnectivityManager::class.java)
         callback?.let { cb -> runCatching { cm?.unregisterNetworkCallback(cb) } }
         callback = null
+        wifi = null
         if (network != null) { network = null; runCatching { cm?.bindProcessToNetwork(null) } }
         receiver?.let { r -> runCatching { app.unregisterReceiver(r) } }
         receiver = null
     }
 
     /** The user (here or on the PC) turned the setting on or off. */
-    fun set(c: Context, on: Boolean, at: Long = System.currentTimeMillis()) {
-        p(c).edit().putBoolean("force", on).putLong("at", at).apply()
-        apply(c.applicationContext, openPanelIfOff = on)
+    fun set(c: Context, on: Boolean, at: Long = System.currentTimeMillis(), fromUser: Boolean = false) {
+        p(c).edit().putBoolean("prefer", on).putLong("prefer_at", at).apply()
+        apply(c.applicationContext, openPanelIfOff = on && fromUser && LinkService.appVisible)
     }
 
     /** The PC's setting, sent on connect: the newer change wins. */
     fun merge(c: Context, on: Boolean, at: Long) {
         if (at <= changedAt(c)) return
-        if (on == enabled(c)) { p(c).edit().putLong("at", at).apply(); refresh(c.applicationContext); return }
+        if (on == enabled(c)) { p(c).edit().putLong("prefer_at", at).apply(); refresh(c.applicationContext); return }
         set(c, on, at)
     }
 
@@ -110,20 +126,18 @@ object WifiForce {
             if (callback == null) {
                 val cb = object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(n: Network) {
-                        network = n
-                        runCatching { cm.bindProcessToNetwork(n) }
-                        refresh(c)
-                        LinkService.instance?.onWifiForced()
+                        wifi = n
+                        rebind(c, cm)
                     }
                     override fun onCapabilitiesChanged(n: Network, caps: NetworkCapabilities) {
-                        if (n == network) refresh(c)
+                        if (n != wifi) return
+                        // Validation can arrive (or go) after onAvailable: re-decide the binding.
+                        if (!rebind(c, cm)) refresh(c)
                     }
                     override fun onLost(n: Network) {
-                        if (n != network) return
-                        network = null
-                        runCatching { cm.bindProcessToNetwork(null) }
-                        refresh(c)
-                        LinkService.instance?.onWifiForced()
+                        if (n != wifi) return
+                        wifi = null
+                        if (!rebind(c, cm)) refresh(c)
                     }
                 }
                 val req = NetworkRequest.Builder()
@@ -136,6 +150,7 @@ object WifiForce {
         } else {
             callback?.let { cb -> runCatching { cm.unregisterNetworkCallback(cb) } }
             callback = null
+            wifi = null
             if (network != null) {
                 network = null
                 runCatching { cm.bindProcessToNetwork(null) }
@@ -149,6 +164,45 @@ object WifiForce {
         refresh(c)
     }
 
+    /** Whether some network other than [n] reaches the internet (mobile data, usually). */
+    private fun otherInternet(cm: ConnectivityManager, n: Network): Boolean = runCatching {
+        @Suppress("DEPRECATION")
+        cm.allNetworks.any { o ->
+            o != n && cm.getNetworkCapabilities(o)?.let { caps ->
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            } == true
+        }
+    }.getOrDefault(false)
+
+    /**
+     * Bind to the held Wi-Fi when it reaches the internet, or when nothing else
+     * does; otherwise use the default network so the relay keeps working.
+     * Returns true when the binding changed (and the link was told).
+     */
+    @Synchronized
+    private fun rebind(c: Context, cm: ConnectivityManager): Boolean {
+        val w = wifi
+        val target = w?.takeIf { n ->
+            val validated = runCatching { cm.getNetworkCapabilities(n)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true }.getOrDefault(false)
+            validated || !otherInternet(cm, n)
+        }
+        if (target == network) return false
+        network = target
+        runCatching { cm.bindProcessToNetwork(target) }
+        refresh(c)
+        LinkService.instance?.onWifiForced()
+        return true
+    }
+
+    /** Android's default network changed (e.g. mobile data came up or went away): re-decide the binding. */
+    fun recheck(c: Context) {
+        if (callback == null) return
+        val cm = c.applicationContext.getSystemService(ConnectivityManager::class.java) ?: return
+        rebind(c.applicationContext, cm)
+    }
+
     fun wifiOn(c: Context): Boolean =
         runCatching { c.applicationContext.getSystemService(WifiManager::class.java)?.isWifiEnabled == true }.getOrDefault(false)
 
@@ -156,14 +210,15 @@ object WifiForce {
     fun refresh(c: Context) {
         val cm = c.getSystemService(ConnectivityManager::class.java)
         val n = network
-        val boundCaps = n?.let { runCatching { cm?.getNetworkCapabilities(it) }.getOrNull() }
+        val held = wifi
+        val boundCaps = (n ?: held)?.let { runCatching { cm?.getNetworkCapabilities(it) }.getOrNull() }
         val activeCaps = runCatching { cm?.let { m -> m.getNetworkCapabilities(m.activeNetwork) } }.getOrNull()
         val activeWifi = activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
         val on = wifiOn(c)
         val st = WifiState(
             force = enabled(c),
             enabled = on,
-            connected = n != null || activeWifi,
+            connected = n != null || held != null || activeWifi,
             bound = n != null,
             internet = (boundCaps ?: activeCaps?.takeIf { activeWifi })?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true,
             at = changedAt(c),
@@ -195,7 +250,7 @@ object WifiForce {
             app.getSystemService(NotificationManager::class.java)?.notify(NOTIF, Notification.Builder(app, App.CH_EVENT)
                 .setSmallIcon(R.drawable.ic_stat)
                 .setContentTitle("Wi-Fi をオンにしてください")
-                .setContentText("「Wi-Fi を強制」がオンです。タップすると Wi-Fi のパネルを開きます")
+                .setContentText("PC から Wi-Fi のパネルを開くよう依頼されました。タップすると開きます")
                 .setContentIntent(pi).setAutoCancel(true).build())
         }
     }

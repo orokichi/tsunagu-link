@@ -56,7 +56,9 @@ export interface Call { number: string; name?: string; type: number; time: numbe
 export interface Photo { id: string; video: boolean; time: number; thumb: string; duration?: number; name: string; size: number }
 export interface Transfer { id: string; name: string; size: number; mime: string; done: number; dir: 'in' | 'out'; state: 'active' | 'done' | 'error'; url?: string
   /** Local preview of an image this PC sent (object URL of the picked file), for the flip card. */
-  preview?: string }
+  preview?: string
+  /** How the phone started this send: 'gesture' = 4-finger swipe-up (ジェスチャーで送信). */
+  src?: string }
 export interface Clip { text: string; time: number; from: 'pc' | 'phone' }
 export interface Toast { id: number; text: string; action?: { label: string; run: () => void } }
 /** A device found by auto-discovery (same public network, see api/ip.js). */
@@ -509,7 +511,7 @@ class Link {
     const params = new URLSearchParams(location.search)
     const focusNotif = params.get('notif') || undefined
     const sharedId = params.get('shared') || undefined
-    this.state = { status: 'starting', code, secret, pushState: pushSupported() ? (pushWanted() && Notification.permission === 'granted' ? 'on' : 'off') : 'unsupported', pushSynced: false, notifs: [], threads: [], sms: {}, smsMore: {}, smsBusy: {}, smsError: {}, calls: [], photos: [], photosMore: false, transfers: [], clips: JSON.parse(ls.get('clips') || '[]'), toasts: [], seed: ls.get('seed') || undefined, focusNotif, fsPath: '', fsItems: [], fsAccess: false, fsReady: false, locBusy: false, ringing: false, mode: ls.get('mode') === 'cloud' ? 'cloud' : 'auto', lanManual: parseLan(ls.get('lanManual')), lanBusy: false, usbSupported: usbSupported(), usbBusy: false, usbMessage: undefined, share: null, shareQueued: false, latency: null, nearby: [], discovery: 'off', pairingWith: null, forceWifi: ls.get('forceWifi') === '1', phoneWifi: null }
+    this.state = { status: 'starting', code, secret, pushState: pushSupported() ? (pushWanted() && Notification.permission === 'granted' ? 'on' : 'off') : 'unsupported', pushSynced: false, notifs: [], threads: [], sms: {}, smsMore: {}, smsBusy: {}, smsError: {}, calls: [], photos: [], photosMore: false, transfers: [], clips: JSON.parse(ls.get('clips') || '[]'), toasts: [], seed: ls.get('seed') || undefined, focusNotif, fsPath: '', fsItems: [], fsAccess: false, fsReady: false, locBusy: false, ringing: false, mode: ls.get('mode') === 'cloud' ? 'cloud' : 'auto', lanManual: parseLan(ls.get('lanManual')), lanBusy: false, usbSupported: usbSupported(), usbBusy: false, usbMessage: undefined, share: null, shareQueued: false, latency: null, nearby: [], discovery: 'off', pairingWith: null, forceWifi: ls.get('preferWifi') !== '0', phoneWifi: null }
     void this.start()
     // If we already know the phone's LAN endpoints (learned during a previous
     // pairing), try the direct route right away; keep retrying while offline
@@ -1005,8 +1007,9 @@ class Link {
     this.learnLan(hello.lan)
     this.set({ status: 'connected', via: c.kind, device: { name: hello.name, model: hello.model, android: hello.android }, seed: hello.seed || this.state.seed, pending: undefined, usbMessage: undefined })
     for (const what of ['info', 'notifs', 'media', 'threads', 'calls', 'sys', 'wifi']) this.send({ t: 'get', what })
-    // 「Wi-Fi を強制」: hand over this PC's setting; the phone keeps the newer one.
-    const fwAt = Number(ls.get('forceWifiAt') || 0)
+    // 「Wi-Fi を優先」 (standard since v1.9): hand over this PC's setting only if
+    // the user changed it here; the phone keeps the newer one.
+    const fwAt = Number(ls.get('preferWifiAt') || 0)
     if (fwAt) this.send({ t: 'wifi_force', on: this.state.forceWifi, at: fwAt })
     this.getPhotos(true)
     // (Re)register the Web Push subscription with this pairing and flush any
@@ -1207,12 +1210,12 @@ class Link {
    *  newer change wins when both sides changed it while apart). */
   setForceWifi(on: boolean) {
     const at = Date.now()
-    ls.set('forceWifi', on ? '1' : '0'); ls.set('forceWifiAt', String(at))
+    ls.set('preferWifi', on ? '1' : '0'); ls.set('preferWifiAt', String(at))
     this.set({ forceWifi: on, phoneWifi: this.state.phoneWifi ? { ...this.state.phoneWifi, force: on } : this.state.phoneWifi })
     if (on && this.state.mode === 'cloud') this.setMode('auto')
     if (this.conn?.open) this.send({ t: 'wifi_force', on, at })
     if (on) { this.lanFailures = 0; this.lanAttemptAt = 0; void this.tryLan() }
-    this.toast(on ? 'Wi-Fi を強制: 同じ Wi-Fi の直接接続を優先します' : 'Wi-Fi の強制をオフにしました')
+    this.toast(on ? 'Wi-Fi を優先: 同じ Wi-Fi の直接接続を優先します' : 'Wi-Fi の優先をオフにしました')
   }
   /** Ask the phone to show its Wi-Fi panel (Android cannot switch Wi-Fi on by itself). */
   openPhoneWifi() {
@@ -1233,12 +1236,12 @@ class Link {
   }
   private onWifiState(m: any) {
     const w: PhoneWifi = { force: !!m.force, enabled: !!m.enabled, connected: !!m.connected, bound: !!m.bound, internet: m.internet == null ? undefined : !!m.internet }
-    const localAt = Number(ls.get('forceWifiAt') || 0)
+    const localAt = Number(ls.get('preferWifiAt') || 0)
     const remoteAt = Number(m.at || 0)
     let force = this.state.forceWifi
     if (remoteAt > localAt && w.force !== force) {
       force = w.force
-      ls.set('forceWifi', force ? '1' : '0'); ls.set('forceWifiAt', String(remoteAt))
+      ls.set('preferWifi', force ? '1' : '0'); ls.set('preferWifiAt', String(remoteAt))
     }
     this.set({ phoneWifi: w, forceWifi: force })
     // The phone just got onto Wi-Fi (or bound to it): try the direct route now.
@@ -1643,7 +1646,7 @@ class Link {
       }
       case 'toast': this.toast(m.text); break
       case 'file_start': {
-        const t: Transfer = { id: m.id, name: m.name, size: m.size, mime: m.mime || 'application/octet-stream', done: 0, dir: 'in', state: 'active' }
+        const t: Transfer = { id: m.id, name: m.name, size: m.size, mime: m.mime || 'application/octet-stream', done: 0, dir: 'in', state: 'active', src: typeof m.src === 'string' ? m.src : undefined }
         this.incoming.set(m.id, { parts: [], t }); this.set({ transfers: [t, ...s.transfers] }); break
       }
       case 'file_chunk': {
@@ -1666,7 +1669,7 @@ class Link {
         const url = URL.createObjectURL(new Blob(f.parts as BlobPart[], { type: f.t.mime }))
         this.updT(m.id, { state: 'done', url, done: f.t.size })
         const a = document.createElement('a'); a.href = url; a.download = f.t.name; a.click()
-        this.notify('ファイルを受信しました', f.t.name); break
+        this.notify(f.t.src === 'gesture' ? 'ジェスチャーで送信されました' : 'ファイルを受信しました', f.t.name); break
       }
     }
   }

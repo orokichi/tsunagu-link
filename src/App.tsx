@@ -284,7 +284,6 @@ function Home({ go }: { go: (v: View) => void }) {
             <label className="btn tonal"><QuickShareIcon size={18} />ファイルを送る<input type="file" multiple hidden onChange={(e) => { if (e.target.files?.length) { link.sendFiles(e.target.files); go('share') } e.target.value = '' }} /></label>
             <button className="btn tonal" onClick={() => link.pushClipboard(true)}><Icon n="content_paste_go" />クリップボードを送る</button>
           </div>
-          <WifiForce compact />
           <form className="field-row" onSubmit={(e) => { e.preventDefault(); if (url) { link.send({ t: 'open_url', url: /^https?:/.test(url) ? url : 'https://' + url }); setUrl(''); link.toast('スマホでリンクを開きました') } }}>
             <Icon n="link" /><input placeholder="スマホで開くリンク" value={url} onChange={(e) => setUrl(e.target.value)} />
             <button className="icon-btn" aria-label="スマホで開く" disabled={!url}><Icon n="send" /></button>
@@ -573,7 +572,7 @@ function TransferRow({ t }: { t: Transfer }) {
     <DropIn id={t.id} fresh={t.dir === 'in' && t.state === 'active' && isFresh(t.id)} onLand={() => haptic('file')}><div className="row-item transfer-row">
       <span className="ftype-wrap"><FlipTile name={t.name} mime={t.mime} src={t.preview || (t.dir === 'in' && t.state === 'done' ? t.url : undefined)} size={40} big={120} /><span className={'ft-dir' + (t.dir === 'in' ? ' in' : '')}><Icon n={t.dir === 'in' ? 'south_west' : 'north_east'} /></span></span>
       <div className="row-body"><div className="row-line"><b className="ellipsis">{t.name}</b><span className="muted small push">{t.state === 'error' ? '失敗' : t.state === 'done' ? fmtSize(t.size) : `${Math.round((t.done / Math.max(t.size, 1)) * 100)}%`}</span></div>
-        {t.state === 'active' ? <Progress value={t.done / Math.max(t.size, 1)} /> : <span className="muted small">{t.dir === 'in' ? 'スマホ → PC' : 'PC → スマホ（ダウンロード/Tsunagu）'}</span>}</div>
+        {t.state === 'active' ? <Progress value={t.done / Math.max(t.size, 1)} /> : <span className="muted small">{t.dir === 'in' ? (t.src === 'gesture' ? 'スマホ → PC · ジェスチャーで送信' : 'スマホ → PC') : 'PC → スマホ（ダウンロード/Tsunagu）'}</span>}</div>
       {t.url && <a className="icon-btn" href={t.url} download={t.name} title="保存"><Icon n="save" /></a>}
     </div></DropIn>
   )
@@ -760,37 +759,27 @@ function Clipboard() {
 function Switch({ on, onChange, disabled, label }: { on: boolean; onChange: (v: boolean) => void; disabled?: boolean; label: string }) {
   return <button className={'switch' + (on ? ' on' : '')} role="switch" aria-checked={on} aria-label={label} disabled={disabled} onClick={() => onChange(!on)}><i /></button>
 }
-/** 「Wi-Fi を強制」: keep the link on Wi-Fi and on the direct LAN route. */
-function WifiForce({ compact }: { compact?: boolean }) {
+/** 「Wi-Fi を優先」: standard since v1.9 (always on unless turned off here), so it
+ *  lives quietly under 詳細 instead of on the home screen. */
+function WifiPrefer() {
   const s = useLink()
   const connected = s.status === 'connected'
-  const tr = TRANSPORT[link.transport()]
   const w = s.phoneWifi
   const wifiOff = connected && !!w && !w.enabled
   const notJoined = connected && !!w && w.enabled && !w.connected
-  const status = !connected ? 'スマホとつながると経路を表示します'
-    : !s.forceWifi ? `いまの経路: ${tr.label}`
-    : wifiOff ? 'スマホの Wi-Fi がオフです。スマホに表示するパネルでオンにしてください'
-    : notJoined ? 'スマホが Wi-Fi に未接続です（PC と同じ Wi-Fi を選んでください）'
-    : link.transport() === 'lan' ? 'Wi-Fi の LAN で直接接続しています（モバイル通信・中継は使っていません）'
-    : w && !w.force ? 'スマホのアプリが古いか、設定を反映中です'
-    : w?.bound ? `スマホの通信を Wi-Fi に固定しました。いまは ${tr.label}。同じ Wi-Fi なら直接接続に切り替えます`
-    : `直接接続を試しています（いまは ${tr.label}）`
+  const status = !s.forceWifi ? 'オフ: Android の既定のネットワークを使います'
+    : wifiOff ? 'スマホの Wi-Fi がオフのため、中継（モバイル通信）でつないでいます'
+    : notJoined ? 'スマホが Wi-Fi に未接続のため、中継でつないでいます'
+    : 'スマホの通信を Wi-Fi に固定し、同じ Wi-Fi なら直接接続（LAN）を使います。直接つながらないときは中継に切り替えます'
   return (
-    <div className={'wifi-force' + (s.forceWifi ? ' on' : '') + (compact ? ' compact' : '')}>
+    <details className="disclosure pad"><summary>詳細</summary>
       <div className="row-item">
-        <span className={'shape-badge' + (s.forceWifi ? ' on' : '')}><Icon n={s.forceWifi ? 'wifi_lock' : 'wifi'} fill={s.forceWifi} /></span>
-        <div className="row-body"><b>Wi-Fi を強制</b><span className="muted small">{status}</span></div>
-        <Switch label="Wi-Fi を強制" on={s.forceWifi} onChange={(v) => link.setForceWifi(v)} />
+        <Avatar icon="wifi" />
+        <div className="row-body"><b>Wi-Fi を優先（標準）</b><span className="muted small">{status}</span></div>
+        <Switch label="Wi-Fi を優先" on={s.forceWifi} onChange={(v) => link.setForceWifi(v)} />
       </div>
-      <div className="chips wifi-chips">
-        <span className={'chip' + (link.transport() === 'lan' ? ' ok' : '')}><Icon n={tr.icon} />{tr.label}</span>
-        {connected && w && <span className="chip"><Icon n={w.enabled ? (w.connected ? 'signal_wifi_4_bar' : 'wifi_find') : 'wifi_off'} />スマホの Wi-Fi: {w.enabled ? (w.connected ? '接続中' : '未接続') : 'オフ'}</span>}
-        {s.forceWifi && w?.bound && <span className="chip ok"><Icon n="lock" />Wi-Fi に固定</span>}
-        {connected && (wifiOff || notJoined || (s.forceWifi && w && !w.connected)) && <button className="chip-btn" onClick={() => link.openPhoneWifi()}><Icon n="open_in_new" />スマホの Wi-Fi パネルを開く</button>}
-      </div>
-      {!compact && <p className="muted small pad">Android はアプリが Wi-Fi を勝手にオンにすることを許可していないため、オフのときはスマホに Wi-Fi のパネルを出してオンにしてもらいます。オンのときは Quick Link の通信を Wi-Fi に固定し（モバイル通信に切り替わらない）、PC と同じ Wi-Fi なら直接接続を優先します。ブラウザからは Wi-Fi 名（SSID）を調べられないため、ネットワークの自動選択はできません。Wi-Fi にインターネットがないと中継は使えず、同じ Wi-Fi の PC とだけつながります。</p>}
-    </div>
+      {connected && (wifiOff || notJoined) && <button className="btn text" onClick={() => link.openPhoneWifi()}><Icon n="open_in_new" />スマホの Wi-Fi パネルを開く</button>}
+    </details>
   )
 }
 function Settings() {
@@ -831,7 +820,6 @@ function Settings() {
           <Avatar icon={viaIcon(s.via)} tone={s.via ? 'primary' : ''} />
           <div className="row-body"><b>{connected ? `${s.device?.name} と接続中` : 'スマートフォンと未接続'}</b><span className="muted small">{TRANSPORT[link.transport()].label}{s.latency != null && connected ? ` · 応答 ${s.latency} ms` : ''}</span></div>
         </div>
-        <WifiForce />
         <div className="row-item">
           <Avatar icon="wifi_find" tone={s.discovery === 'on' ? 'primary' : ''} />
           <div className="row-body"><b>自動検出</b><span className="muted small">{s.discovery === 'on' ? '同じ Wi-Fi の Quick Link アプリを自動で見つけ、ペアリング済みのスマホには自動で再接続します' : s.discovery === 'starting' ? '準備中…' : 'いまは使えません（オフライン、またはブラウザが非対応）'}</span></div>
@@ -845,6 +833,7 @@ function Settings() {
             </button>
           ))}
         </div>
+        <WifiPrefer />
       </section>
 
       <section className="card list">

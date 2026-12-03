@@ -396,7 +396,7 @@ fun TransferSummary(transfers: List<Transfer>, pcName: String) {
 
 /* ---------------- 他のアプリの上に重ねて表示 (SYSTEM_ALERT_WINDOW) ---------------- */
 
-private class OverlayOwner : SavedStateRegistryOwner, ViewModelStoreOwner {
+internal class OverlayOwner : SavedStateRegistryOwner, ViewModelStoreOwner {
     private val registry = LifecycleRegistry(this)
     private val saved = SavedStateRegistryController.create(this)
     private val store = ViewModelStore()
@@ -493,7 +493,7 @@ private fun OverlayContent(onClose: () -> Unit) {
                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     val r = req
                     if (wifiPrompt && r == null) {
-                        // 「Wi-Fi を強制」: Wi-Fi is off. A tap on this (visible) window may
+                        // 「Wi-Fi を優先」: the PC asked for the Wi-Fi panel. A tap on this (visible) window may
                         // open the system Wi-Fi panel even though the app is in the background.
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             Box(Modifier.size(44.dp).clip(MaterialShapes.Cookie9Sided.toShape()).background(cs.tertiaryContainer), contentAlignment = Alignment.Center) {
@@ -501,7 +501,7 @@ private fun OverlayContent(onClose: () -> Unit) {
                             }
                             Column(Modifier.weight(1f)) {
                                 Text("Wi-Fi をオンにしてください", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                                Text("$pcName との接続で「Wi-Fi を強制」がオンです。Android ではアプリが Wi-Fi をオンにできないため、パネルから切り替えてください。",
+                                Text("$pcName から Wi-Fi のパネルを開くよう依頼されました。Android ではアプリが Wi-Fi をオンにできないため、パネルから切り替えてください。",
                                     style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                             }
                         }
