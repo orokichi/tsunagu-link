@@ -3,7 +3,7 @@ import { link, APP_VERSION } from './link'
 import type { Notif, Photo, Transfer, State } from './link'
 import { applyTheme } from './theme'
 import { Icon, QuickShareIcon } from './icons'
-import { FileTypeIcon, TransferFlight } from './transfer'
+import { DropIn, FileTypeIcon, FlipTile, TransferFlight, haptic, isFresh } from './transfer'
 export { Icon, QuickShareIcon }
 
 /**
@@ -47,6 +47,14 @@ const fmtTime = (t: number) => {
   return d.toDateString() === now.toDateString() ? d.toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' }) : d.toLocaleDateString('ja-JP', { month: 'short', day: 'numeric' })
 }
 const fmtDur = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`
+const TRANSPORT: Record<string, { label: string; icon: string }> = {
+  lan: { label: 'Wi-Fi LAN 直接', icon: 'wifi' },
+  'relay-wifi': { label: '中継（Wi-Fi 経由）', icon: 'cloud_sync' },
+  'relay-mobile': { label: '中継（モバイル通信）', icon: 'signal_cellular_alt' },
+  relay: { label: '中継（クラウド）', icon: 'cloud' },
+  usb: { label: 'USB ケーブル', icon: 'usb' },
+  none: { label: '未接続', icon: 'link_off' },
+}
 const viaLabel = (via?: string) => via === 'lan' ? '同じネットワークで直接接続' : via === 'usb' ? 'USB ケーブルで接続' : via === 'cloud' ? 'クラウド経由で接続' : '未接続'
 const viaIcon = (via?: string) => via === 'lan' ? 'wifi' : via === 'usb' ? 'usb' : via === 'cloud' ? 'cloud' : 'link_off'
 
@@ -264,7 +272,7 @@ function Home({ go }: { go: (v: View) => void }) {
               <h2 className="title-l">{s.device?.name}</h2>
               <div className="muted">{s.device?.model} · Android {s.device?.android}</div>
               <div className="chips">
-                <span className="chip ok"><Icon n={viaIcon(s.via)} />{viaLabel(s.via)}</span>
+                <span className="chip ok"><Icon n={TRANSPORT[link.transport()].icon} />{TRANSPORT[link.transport()].label}</span>
                 {i?.net && <span className="chip"><Icon n="signal_cellular_alt" />{i.carrier ? `${i.carrier} · ` : ''}{i.net}</span>}
                 {i?.ringer && <span className="chip"><Icon n={s.sys?.ringer === 'silent' ? 'notifications_off' : s.sys?.ringer === 'vibrate' ? 'vibration' : 'notifications_active'} />{i.ringer}</span>}
               </div>
@@ -276,6 +284,7 @@ function Home({ go }: { go: (v: View) => void }) {
             <label className="btn tonal"><QuickShareIcon size={18} />ファイルを送る<input type="file" multiple hidden onChange={(e) => { if (e.target.files?.length) { link.sendFiles(e.target.files); go('share') } e.target.value = '' }} /></label>
             <button className="btn tonal" onClick={() => link.pushClipboard(true)}><Icon n="content_paste_go" />クリップボードを送る</button>
           </div>
+          <WifiForce compact />
           <form className="field-row" onSubmit={(e) => { e.preventDefault(); if (url) { link.send({ t: 'open_url', url: /^https?:/.test(url) ? url : 'https://' + url }); setUrl(''); link.toast('スマホでリンクを開きました') } }}>
             <Icon n="link" /><input placeholder="スマホで開くリンク" value={url} onChange={(e) => setUrl(e.target.value)} />
             <button className="icon-btn" aria-label="スマホで開く" disabled={!url}><Icon n="send" /></button>
@@ -561,12 +570,12 @@ function Photos() {
 /* ---------- Quick Share ---------- */
 function TransferRow({ t }: { t: Transfer }) {
   return (
-    <div className="row-item">
-      <span className="ftype-wrap"><FileTypeIcon name={t.name} mime={t.mime} size={40} /><span className={'ft-dir' + (t.dir === 'in' ? ' in' : '')}><Icon n={t.dir === 'in' ? 'south_west' : 'north_east'} /></span></span>
+    <DropIn id={t.id} fresh={t.dir === 'in' && t.state === 'active' && isFresh(t.id)} onLand={() => haptic('file')}><div className="row-item transfer-row">
+      <span className="ftype-wrap"><FlipTile name={t.name} mime={t.mime} src={t.preview || (t.dir === 'in' && t.state === 'done' ? t.url : undefined)} size={40} big={120} /><span className={'ft-dir' + (t.dir === 'in' ? ' in' : '')}><Icon n={t.dir === 'in' ? 'south_west' : 'north_east'} /></span></span>
       <div className="row-body"><div className="row-line"><b className="ellipsis">{t.name}</b><span className="muted small push">{t.state === 'error' ? '失敗' : t.state === 'done' ? fmtSize(t.size) : `${Math.round((t.done / Math.max(t.size, 1)) * 100)}%`}</span></div>
         {t.state === 'active' ? <Progress value={t.done / Math.max(t.size, 1)} /> : <span className="muted small">{t.dir === 'in' ? 'スマホ → PC' : 'PC → スマホ（ダウンロード/Tsunagu）'}</span>}</div>
       {t.url && <a className="icon-btn" href={t.url} download={t.name} title="保存"><Icon n="save" /></a>}
-    </div>
+    </div></DropIn>
   )
 }
 function Share() {
@@ -583,7 +592,7 @@ function Share() {
       <div className="two-pane even">
         <div className="col">
           <label className={'card dropzone' + (sending.length ? ' sending' : '')}>
-            <span className="dz-mark"><QuickShareIcon size={40} /></span>
+            <span className="dz-mark"><QuickShareIcon size={36} /></span>
             <b>{sending.length ? `送信中… ${pct}%` : 'ファイルを選択、またはここにドロップ'}</b>
             <span className="muted small">スマホの「ダウンロード/Tsunagu」に保存されます</span>
             <input type="file" multiple hidden onChange={(e) => { if (e.target.files?.length) link.sendFiles(e.target.files); e.target.value = '' }} />
@@ -621,7 +630,7 @@ function ShareSheet() {
   return (
     <div className="scrim" onClick={() => link.closeShare()}>
       <div className="dialog" onClick={(ev) => ev.stopPropagation()} role="dialog" aria-label="共有された内容をスマートフォンに送信">
-        <div className="dialog-head"><QuickShareIcon size={28} /><h2 className="title-m">スマートフォンに送信</h2><button className="icon-btn" aria-label="閉じる" onClick={() => link.closeShare()}><Icon n="close" /></button></div>
+        <div className="dialog-head"><QuickShareIcon size={36} tonal /><h2 className="title-m">スマートフォンに送信</h2><button className="icon-btn" aria-label="閉じる" onClick={() => link.closeShare()}><Icon n="close" /></button></div>
         {count > 0 && <div className="list">{e.files.map((f) => (
           <div key={f.key} className="row-item"><FileTypeIcon name={f.name} mime={f.type} size={40} /><div className="row-body"><b className="ellipsis">{f.name}</b><span className="small muted">{fmtSize(f.size)}</span></div></div>
         ))}</div>}
@@ -751,6 +760,39 @@ function Clipboard() {
 function Switch({ on, onChange, disabled, label }: { on: boolean; onChange: (v: boolean) => void; disabled?: boolean; label: string }) {
   return <button className={'switch' + (on ? ' on' : '')} role="switch" aria-checked={on} aria-label={label} disabled={disabled} onClick={() => onChange(!on)}><i /></button>
 }
+/** 「Wi-Fi を強制」: keep the link on Wi-Fi and on the direct LAN route. */
+function WifiForce({ compact }: { compact?: boolean }) {
+  const s = useLink()
+  const connected = s.status === 'connected'
+  const tr = TRANSPORT[link.transport()]
+  const w = s.phoneWifi
+  const wifiOff = connected && !!w && !w.enabled
+  const notJoined = connected && !!w && w.enabled && !w.connected
+  const status = !connected ? 'スマホとつながると経路を表示します'
+    : !s.forceWifi ? `いまの経路: ${tr.label}`
+    : wifiOff ? 'スマホの Wi-Fi がオフです。スマホに表示するパネルでオンにしてください'
+    : notJoined ? 'スマホが Wi-Fi に未接続です（PC と同じ Wi-Fi を選んでください）'
+    : link.transport() === 'lan' ? 'Wi-Fi の LAN で直接接続しています（モバイル通信・中継は使っていません）'
+    : w && !w.force ? 'スマホのアプリが古いか、設定を反映中です'
+    : w?.bound ? `スマホの通信を Wi-Fi に固定しました。いまは ${tr.label}。同じ Wi-Fi なら直接接続に切り替えます`
+    : `直接接続を試しています（いまは ${tr.label}）`
+  return (
+    <div className={'wifi-force' + (s.forceWifi ? ' on' : '') + (compact ? ' compact' : '')}>
+      <div className="row-item">
+        <span className={'shape-badge' + (s.forceWifi ? ' on' : '')}><Icon n={s.forceWifi ? 'wifi_lock' : 'wifi'} fill={s.forceWifi} /></span>
+        <div className="row-body"><b>Wi-Fi を強制</b><span className="muted small">{status}</span></div>
+        <Switch label="Wi-Fi を強制" on={s.forceWifi} onChange={(v) => link.setForceWifi(v)} />
+      </div>
+      <div className="chips wifi-chips">
+        <span className={'chip' + (link.transport() === 'lan' ? ' ok' : '')}><Icon n={tr.icon} />{tr.label}</span>
+        {connected && w && <span className="chip"><Icon n={w.enabled ? (w.connected ? 'signal_wifi_4_bar' : 'wifi_find') : 'wifi_off'} />スマホの Wi-Fi: {w.enabled ? (w.connected ? '接続中' : '未接続') : 'オフ'}</span>}
+        {s.forceWifi && w?.bound && <span className="chip ok"><Icon n="lock" />Wi-Fi に固定</span>}
+        {connected && (wifiOff || notJoined || (s.forceWifi && w && !w.connected)) && <button className="chip-btn" onClick={() => link.openPhoneWifi()}><Icon n="open_in_new" />スマホの Wi-Fi パネルを開く</button>}
+      </div>
+      {!compact && <p className="muted small pad">Android はアプリが Wi-Fi を勝手にオンにすることを許可していないため、オフのときはスマホに Wi-Fi のパネルを出してオンにしてもらいます。オンのときは Quick Link の通信を Wi-Fi に固定し（モバイル通信に切り替わらない）、PC と同じ Wi-Fi なら直接接続を優先します。ブラウザからは Wi-Fi 名（SSID）を調べられないため、ネットワークの自動選択はできません。Wi-Fi にインターネットがないと中継は使えず、同じ Wi-Fi の PC とだけつながります。</p>}
+    </div>
+  )
+}
 function Settings() {
   const s = useLink()
   const target = link.lanTarget()
@@ -787,8 +829,9 @@ function Settings() {
       <section className="card list">
         <div className="row-item">
           <Avatar icon={viaIcon(s.via)} tone={s.via ? 'primary' : ''} />
-          <div className="row-body"><b>{connected ? `${s.device?.name} と接続中` : 'スマートフォンと未接続'}</b><span className="muted small">{viaLabel(s.via)}{s.latency != null && connected ? ` · 応答 ${s.latency} ms` : ''}</span></div>
+          <div className="row-body"><b>{connected ? `${s.device?.name} と接続中` : 'スマートフォンと未接続'}</b><span className="muted small">{TRANSPORT[link.transport()].label}{s.latency != null && connected ? ` · 応答 ${s.latency} ms` : ''}</span></div>
         </div>
+        <WifiForce />
         <div className="row-item">
           <Avatar icon="wifi_find" tone={s.discovery === 'on' ? 'primary' : ''} />
           <div className="row-body"><b>自動検出</b><span className="muted small">{s.discovery === 'on' ? '同じ Wi-Fi の Quick Link アプリを自動で見つけ、ペアリング済みのスマホには自動で再接続します' : s.discovery === 'starting' ? '準備中…' : 'いまは使えません（オフライン、またはブラウザが非対応）'}</span></div>
@@ -975,11 +1018,11 @@ export default function App() {
         <button className="icon-btn menu-btn" aria-label="メニュー" onClick={() => setDrawer((d) => !d)}><Icon n="menu" /></button>
         <div className="brand"><img src="/icon.svg" alt="" /><span>Quick Link</span></div>
         {connected ? <Search go={go} /> : <div className="search-spacer" />}
-        <button className={'status-chip' + (connected ? ' ok' : '')} onClick={() => go('settings')} title={connected ? viaLabel(s.via) : '未接続'}>
+        <button className={'status-chip' + (connected ? ' ok' : '')} onClick={() => go('settings')} title={connected ? TRANSPORT[link.transport()].label : '未接続'}>
           <Icon n={connected ? 'smartphone' : 'phonelink_off'} fill={connected} />
           <span className="status-name">{connected ? s.device?.name : '未接続'}</span>
           {connected && s.info && <span className="status-batt"><Icon n={batteryIcon(s.info.battery, !!s.info.charging, !!s.info.powerSave)} />{s.info.battery}%</span>}
-          {connected && <Icon n={viaIcon(s.via)} />}
+          {connected && <Icon n={TRANSPORT[link.transport()].icon} />}
         </button>
       </header>
       <nav className="nav" aria-label="メイン">

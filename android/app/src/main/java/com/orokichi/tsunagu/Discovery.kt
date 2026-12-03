@@ -8,6 +8,7 @@ import android.os.SystemClock
 import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.VibrationEffect.Composition.PRIMITIVE_CLICK
+import android.os.VibrationEffect.Composition.PRIMITIVE_THUD
 import android.os.VibrationEffect.Composition.PRIMITIVE_TICK
 import android.os.VibratorManager
 
@@ -53,6 +54,8 @@ object Haptics {
     fun file(c: Context) = play(c, "file")
     fun done(c: Context) = play(c, "done")
     fun error(c: Context) = play(c, "error")
+    /** A received file card touching down (the drop-in animation's landing). */
+    fun land(c: Context) = play(c, "land")
 
     private fun play(c: Context, kind: String) {
         val now = SystemClock.uptimeMillis()
@@ -74,6 +77,11 @@ object Haptics {
                     .addPrimitive(PRIMITIVE_CLICK, 0.8f)
                     .addPrimitive(PRIMITIVE_CLICK, 1f, 90)
                     .compose() else VibrationEffect.createPredefined(VibrationEffect.EFFECT_DOUBLE_CLICK)
+                "land" -> if (v.areAllPrimitivesSupported(PRIMITIVE_THUD)) VibrationEffect.startComposition()
+                    .addPrimitive(PRIMITIVE_THUD, 0.55f)
+                    .compose() else if (rich) VibrationEffect.startComposition()
+                    .addPrimitive(PRIMITIVE_CLICK, 0.6f)
+                    .compose() else VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK)
                 else -> VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK)
             }
             if (Build.VERSION.SDK_INT >= 33) {

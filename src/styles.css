@@ -16,10 +16,21 @@
   --press: color-mix(in srgb, var(--md-on-surface) 12%, transparent);
   --r-card: 16px; --r-l: 20px; --r-m: 12px;
   --ease: cubic-bezier(.2, 0, 0, 1);
+  /* M3 Expressive motion: spatial springs as CSS linear() curves (fast + bouncy)
+     and an emphasized fallback for browsers without linear(). */
+  --spring-fast: cubic-bezier(.3, 1.3, .5, 1);
+  --spring-bouncy: cubic-bezier(.34, 1.56, .64, 1);
+  --dur-spring: .45s;
   --bar-h: 56px;
   --nav-w: 248px;
   font-family: var(--font);
   color-scheme: light dark;
+}
+@supports (transition-timing-function: linear(0, 1)) {
+  :root {
+    --spring-fast: linear(0, .1 3.1%, .37 7.3%, .74 13.6%, .93 18.6%, 1.04 24.1%, 1.07 28.4%, 1.06 34.6%, 1.01 45.7%, .995 56%, 1);
+    --spring-bouncy: linear(0, .07 2.4%, .29 5.4%, .66 9.6%, 1.06 15.3%, 1.18 18.9%, 1.21 21.6%, 1.17 25.4%, 1.04 31.4%, .96 37.4%, .95 41.4%, .98 49.6%, 1.01 59.6%, 1);
+  }
 }
 @media (prefers-color-scheme: dark) { :root { --card: var(--md-surface-container); --app-base: var(--md-surface); } }
 * { box-sizing: border-box; }
@@ -89,8 +100,6 @@ a { color: inherit; text-decoration: none; }
 .nav-scrim { display: none; }
 
 .main { grid-area: main; min-width: 0; min-height: 0; overflow-y: auto; padding: 4px 16px 16px 4px; scrollbar-gutter: stable; }
-.main > * { animation: enter .25s var(--ease); }
-@keyframes enter { from { opacity: 0; transform: translateY(6px); } }
 
 /* Installed PWA with Window Controls Overlay: the app bar IS the title bar. */
 @media (display-mode: window-controls-overlay) {
@@ -239,12 +248,24 @@ input:focus, textarea:focus { border-color: var(--md-primary); box-shadow: inset
 .row-item.sel { background: var(--md-secondary-container); color: var(--md-on-secondary-container); }
 .row-item.sel .muted { color: inherit; opacity: .8; }
 .row-item.unread b { font-weight: 700; }
+/* Rows always take the height of their content. Lists are flex columns, and a
+   flex item may shrink below its content down to its min-height: inside a
+   height-capped scrolling card (.two-pane > .card.scroll) every row was
+   squeezed to 56px while its text kept its height, so the "App · time" line
+   and multi-line bodies painted over the neighbouring rows. */
+.list > *, .card.list > *, .card.scroll > *, .card > .list { flex-shrink: 0; }
 .row-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .row-body b { font-weight: 500; }
 .row-line { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .row-line b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row-line .push { margin-left: auto; padding-left: 8px; white-space: nowrap; }
-.notif p { color: var(--md-on-surface-variant); word-break: break-word; }
+.row-item.notif { align-items: flex-start; }
+.row-item.notif > .avatar { margin-top: 2px; }
+.row-item.notif > .icon-btn { margin-top: -4px; }
+.notif .row-body > b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.notif .row-body > .muted.small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.notif p { color: var(--md-on-surface-variant); word-break: break-word; overflow-wrap: anywhere; }
+.notif p.clamp { display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; max-height: calc(2 * 1.45em); }
 .notif .field-row { margin-top: 6px; }
 .notif .chips { margin-top: 6px; }
 .avatar { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; background: var(--md-surface-container-high); color: var(--md-on-surface-variant); flex: none; overflow: hidden; font-weight: 500; }
@@ -421,10 +442,15 @@ input:focus, textarea:focus { border-color: var(--md-primary); box-shadow: inset
 
 
 /* ---------------- Quick Share mark / file types / transfer animation ---------------- */
-.qsicon { flex: none; display: inline-block; vertical-align: middle; border-radius: 50%; }
-.nav-qs { margin: 0 0 0 0; }
-.nav-item:disabled .nav-qs { filter: grayscale(1); opacity: .5; }
-.dz-mark .qsicon { box-shadow: 0 2px 8px #4285f455; }
+/* Quick Share: the arrows are a glyph in currentColor like every other icon;
+   the tonal variant sits on the same secondary container as the avatars. */
+.qsicon { flex: none; display: inline-block; vertical-align: middle; color: inherit; }
+.qsicon.tonal { color: var(--md-on-secondary-container); }
+.qsicon.tonal .qs-disc { fill: var(--md-secondary-container); }
+.qsicon .qs-arrows { transform-origin: 111px 111px; transition: transform var(--dur-spring) var(--spring-bouncy); }
+.nav-item:hover .qsicon .qs-arrows, .btn:hover .qsicon .qs-arrows, .dropzone:hover .qsicon .qs-arrows { transform: rotate(180deg); }
+.dropzone.sending .qsicon .qs-arrows { animation: qs-spin 1.2s var(--ease) infinite; }
+@keyframes qs-spin { to { transform: rotate(360deg); } }
 .ftype { display: inline-grid; place-items: center; flex: none; border-radius: 28%; color: #fff; box-shadow: inset 0 -2px 0 #0000001f; line-height: 1; }
 .ftype .ms { width: 1em; }
 .ft-pdf { background: #d93025; } .ft-image { background: #1e8e3e; } .ft-video { background: #c5221f; background: linear-gradient(135deg, #e8453c, #a142f4); }
@@ -488,3 +514,77 @@ input:focus, textarea:focus { border-color: var(--md-primary); box-shadow: inset
 @media (max-width: 600px) { .tflight { right: 16px; left: 16px; width: auto; bottom: 16px; } }
 
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } .tf-fly { opacity: 1; left: 50%; transform: translate(-50%, -50%); } .tf-fly + .tf-fly { display: none; } }
+
+
+/* ---------------- receive drop / image flip ---------------- */
+.dropin { will-change: transform; }
+.tf-drops { display: flex; flex-wrap: wrap; gap: 8px; padding: 2px 0; min-height: 40px; align-items: flex-end; cursor: default; }
+.tf-drop { display: inline-grid; position: relative; border-radius: 12px; }
+.tf-drop.busy::after { content: ''; position: absolute; inset: -3px; border-radius: 14px; border: 2px solid var(--md-primary); opacity: .6; animation: tf-ring 1.1s var(--ease) infinite; pointer-events: none; }
+.tf-drop.err { filter: grayscale(1); opacity: .6; }
+@keyframes tf-ring { 50% { opacity: .15; transform: scale(1.08); } }
+.flip { position: relative; padding: 0; border: 0; background: none; perspective: 600px; flex: none; cursor: pointer; border-radius: 12px;
+  transition: width var(--dur-spring) var(--spring-fast), height var(--dur-spring) var(--spring-fast); }
+.flip-in { position: absolute; inset: 0; transform-style: preserve-3d; transition: transform .6s var(--spring-bouncy); }
+.flip.on .flip-in { transform: rotateY(180deg); }
+.flip-face { position: absolute; inset: 0; display: grid; place-items: center; backface-visibility: hidden; -webkit-backface-visibility: hidden; border-radius: 12px; overflow: hidden; }
+.flip-face.front .ftype { width: 100% !important; height: 100% !important; }
+.flip-face.back { transform: rotateY(180deg); background: var(--md-surface-container-highest); box-shadow: 0 4px 14px #0003; border-radius: 16px; }
+.flip-face.back img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.flip-hint { position: absolute; right: -2px; bottom: -2px; width: 16px !important; height: 16px; font-size: 12px !important; display: grid; place-items: center; border-radius: 50%;
+  background: var(--md-primary); color: var(--md-on-primary); box-shadow: 0 0 0 2px var(--card); }
+.flip:hover .flip-in { transform: rotateY(-14deg); }
+.flip.on:hover .flip-in { transform: rotateY(194deg); }
+.transfer-row .ftype-wrap { align-self: flex-start; }
+
+/* ---------------- 「Wi-Fi を強制」 ---------------- */
+.wifi-force { display: flex; flex-direction: column; border-radius: var(--r-l); transition: background .3s var(--ease); }
+.wifi-force.compact { background: var(--md-surface-container-high); padding: 4px 12px 10px; }
+.wifi-force.compact.on { background: var(--md-secondary-container); color: var(--md-on-secondary-container); }
+.wifi-force.compact .row-item { padding: 6px 0; min-height: 48px; }
+.wifi-force.compact.on .muted { color: inherit; opacity: .85; }
+.wifi-chips { padding: 0 16px 8px; }
+.wifi-force.compact .wifi-chips { padding: 0; }
+.shape-badge { width: 40px; height: 40px; flex: none; display: grid; place-items: center; border-radius: 50%; background: var(--md-surface-container-highest); color: var(--md-on-surface-variant);
+  transition: border-radius var(--dur-spring) var(--spring-bouncy), background .25s var(--ease), color .25s var(--ease), rotate .6s var(--spring-bouncy); }
+.shape-badge.on { border-radius: 30% 70% 70% 30% / 30% 30% 70% 70%; background: var(--md-primary); color: var(--md-on-primary); rotate: 45deg; }
+.shape-badge.on .ms { rotate: -45deg; }
+
+/* ---------------- M3 Expressive motion ---------------- */
+/* Shape morph on press: round buttons square off, then spring back. */
+.btn, .icon-btn, .chip-btn, .tile, .key, .call-btn, .seg button, .nav-item, .crumb, .thumb, .status-chip {
+  transition: border-radius var(--dur-spring) var(--spring-bouncy), transform var(--dur-spring) var(--spring-bouncy), background .15s var(--ease), box-shadow .15s var(--ease), color .15s var(--ease); }
+.btn:not(:disabled):active { border-radius: 10px; transform: scale(.97); }
+.icon-btn:not(:disabled):active { border-radius: 12px; transform: scale(.92); }
+.chip-btn:active, .crumb:active { border-radius: 16px; transform: scale(.96); }
+.tile:not(:disabled):active { border-radius: 16px; transform: scale(.97); }
+.tile.on { border-radius: 18px; }
+.key:active, .call-btn:active { border-radius: 22px; transform: scale(.94); }
+.nav-item:not(:disabled):active { transform: scale(.97); border-radius: 12px; }
+.thumb:active { transform: scale(.96); border-radius: 20px; }
+.status-chip:active { border-radius: 10px; }
+.switch i { transition: transform var(--dur-spring) var(--spring-bouncy), background .2s, width .2s var(--ease), height .2s var(--ease), top .2s var(--ease), left .2s var(--ease); }
+.switch.on i { width: 16px; height: 16px; top: 2px; left: 2px; }
+.switch:not(:disabled):active i { width: 22px; height: 16px; top: 2px; }
+.switch.on:not(:disabled):active i { transform: translateX(10px); }
+.nav-item.on .ms, .nav-item.on .qsicon { animation: nav-pop .5s var(--spring-bouncy); }
+@keyframes nav-pop { from { transform: scale(.7); } }
+.main > * { animation: enter .5s var(--spring-fast); }
+@keyframes enter { from { opacity: 0; transform: translateY(14px) scale(.99); } }
+.card { transition: box-shadow .2s var(--ease); }
+.row-item.clickable { transition: background .15s var(--ease), border-radius .3s var(--spring-fast); }
+.row-item.clickable:active { border-radius: 16px; }
+.dialog { animation: pop .45s var(--spring-bouncy); }
+.toast { animation: toast-in .45s var(--spring-bouncy); }
+@keyframes toast-in { from { transform: translateY(24px) scale(.9); opacity: 0; } }
+.tflight { animation: tf-in .55s var(--spring-bouncy); }
+.tflight.finished { animation: tf-in .55s var(--spring-bouncy), tf-out .4s var(--ease) 3.2s forwards; }
+.dz-mark { transition: border-radius var(--dur-spring) var(--spring-bouncy), transform var(--dur-spring) var(--spring-bouncy); }
+.dropzone:hover .dz-mark { border-radius: 30%; transform: scale(1.06); }
+.dropzone:active .dz-mark { border-radius: 22%; transform: scale(.94); }
+.drop-overlay { animation: pop .4s var(--spring-bouncy); }
+.drop-overlay .qsicon { animation: qs-spin 1.6s var(--ease) infinite; }
+.list > .row-item, .list > .dropin { animation: row-in .5s var(--spring-fast) both; }
+@keyframes row-in { from { opacity: 0; transform: translateY(8px); } }
+
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } .flip.on .flip-in { transform: rotateY(180deg); } }

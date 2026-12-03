@@ -4,6 +4,9 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 「Wi-Fi を強制」: request / bind the Wi-Fi network, read whether Wi-Fi is on -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <!-- 探す: the link service takes the location type while it runs, so a position
@@ -65,7 +68,7 @@
             </intent-filter>
         </activity>
 
-        <activity android:name=".ShareActivity" android:exported="true" android:label="@string/share_label" android:icon="@drawable/ic_quick_share"
+        <activity android:name=".ShareActivity" android:exported="true" android:label="@string/share_label" android:icon="@drawable/ic_quick_share_tonal"
             android:theme="@style/Theme.Tsunagu.Transparent" android:excludeFromRecents="true" android:noHistory="true">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />

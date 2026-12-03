@@ -20,3 +20,7 @@ if ('serviceWorker' in navigator) {
     window.setInterval(() => { reg.update().catch(() => {}) }, 30 * 60 * 1000)
   }).catch(() => {})
 }
+
+// Development only (stripped from production builds): lets a headless browser
+// drive the UI with mock data for visual checks.
+if (import.meta.env.DEV) import('./link').then(({ link }) => { (window as any).__ql = link })

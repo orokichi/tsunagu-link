@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import type { Transfer } from './link'
 import { Icon, QuickShareIcon } from './icons'
 
@@ -12,6 +13,12 @@ import { Icon, QuickShareIcon } from './icons'
  * devices that can vibrate (Chrome on Android, some touch laptops),
  * navigator.vibrate() taps on start, on each finished file and on completion —
  * the same rhythm the Android app plays with its haptics.
+ *
+ * Received files also *arrive*: each new incoming file drops in from the top
+ * of the window as a card and lands on the transfer card with real spring
+ * physics (a damped spring simulated into Web Animations keyframes), and the
+ * landing is felt — the tap fires at the moment the card first touches down.
+ * Image files can be flipped over (3D card flip) to reveal a preview.
  */
 
 export type FileKind = 'pdf' | 'image' | 'video' | 'audio' | 'doc' | 'sheet' | 'slide' | 'zip' | 'apk' | 'code' | 'text' | 'file'
@@ -79,6 +86,101 @@ export function haptic(kind: 'start' | 'file' | 'done' | 'error') {
   if (!canVibrate()) return
   const p = kind === 'start' ? [14] : kind === 'file' ? [8] : kind === 'done' ? [18, 70, 32] : [60, 40, 60]
   try { (navigator as any).vibrate(p) } catch {}
+}
+
+
+/* ---------------- spring physics ---------------- */
+export interface SpringSpec { stiffness: number; damping: number; mass?: number }
+/** M3 Expressive spatial springs (fast / default / slow), in the same units as Compose. */
+export const SPRING = {
+  fast: { stiffness: 800, damping: 34 } as SpringSpec,
+  bouncy: { stiffness: 380, damping: 15 } as SpringSpec,
+  drop: { stiffness: 260, damping: 13 } as SpringSpec,
+}
+/**
+ * Simulates a damped spring from `from` to 0 and returns the progress samples
+ * (1 → 0 with overshoot), the duration, and the moment it first reaches the
+ * target (the "landing", used to sync the haptic tap).
+ */
+export function simulateSpring(spec: SpringSpec, v0 = 0) {
+  const m = spec.mass ?? 1, dt = 1 / 120
+  let x = 1, v = v0, t = 0, landed = -1
+  const pts: number[] = [x]
+  while (t < 3) {
+    const a = (-spec.stiffness * x - spec.damping * v) / m
+    v += a * dt; x += v * dt; t += dt
+    if (landed < 0 && x <= 0) landed = t
+    pts.push(x)
+    if (t > 0.2 && Math.abs(x) < 0.002 && Math.abs(v) < 0.02) break
+  }
+  pts[pts.length - 1] = 0
+  return { pts, duration: t * 1000, landAt: (landed < 0 ? t : landed) * 1000 }
+}
+/** When each transfer was first drawn: a card only falls while it is new. */
+const firstSeen = new Map<string, number>()
+export function isFresh(id: string) {
+  const now = Date.now()
+  const t = firstSeen.get(id)
+  if (t === undefined) { firstSeen.set(id, now); if (firstSeen.size > 200) firstSeen.delete(firstSeen.keys().next().value as string); return true }
+  return now - t < 700
+}
+const reducedMotion = () => typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches
+
+/**
+ * A file card that falls from the top of the window and lands in place with a
+ * springy bounce. Only cards that are new when they mount fall; the rest are
+ * drawn in place (so re-renders never replay the drop).
+ */
+export function DropIn({ id, fresh, children, onLand, className = '' }: { id: string; fresh: boolean; children: ReactNode; onLand?: () => void; className?: string }) {
+  const ref = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (!el || !fresh || reducedMotion() || typeof el.animate !== 'function') { if (fresh) onLand?.(); return }
+    const top = el.getBoundingClientRect().top
+    const dist = Math.max(160, top + 80) // from just above the window's top edge
+    const { pts, duration, landAt } = simulateSpring(SPRING.drop)
+    const tilt = ((id.charCodeAt(0) || 7) % 2 ? 1 : -1) * (8 + (id.length % 7))
+    const step = Math.max(1, Math.floor(pts.length / 90))
+    const frames: Keyframe[] = []
+    for (let i = 0; i < pts.length; i += step) {
+      const x = pts[i]
+      // Squash a little on impact (x < 0 is the overshoot past the landing spot).
+      const squash = x < 0 ? Math.min(0.12, -x * 1.6) : 0
+      frames.push({
+        offset: Math.min(1, i / (pts.length - 1)),
+        transform: `translateY(${(-x * dist).toFixed(1)}px) rotate(${(x * tilt).toFixed(2)}deg) scale(${(1 + squash * 0.6).toFixed(3)}, ${(1 - squash).toFixed(3)})`,
+        opacity: x > 0.85 ? Math.max(0, (1 - x) / 0.15) : 1,
+      })
+    }
+    frames.push({ offset: 1, transform: 'none', opacity: 1 })
+    const anim = el.animate(frames, { duration, easing: 'linear', fill: 'backwards' })
+    const land = window.setTimeout(() => onLand?.(), landAt)
+    return () => { clearTimeout(land); anim.cancel() }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id])
+  return <div ref={ref} className={'dropin ' + className}>{children}</div>
+}
+
+/**
+ * The file's type tile; for an image with a preview, a card that flips over in
+ * 3D on tap to show the picture (tap again to flip back). The flip runs on a
+ * spring, and the tile grows a little so the preview is worth looking at.
+ */
+export function FlipTile({ name, mime, src, size = 40, big = 112, className = '' }: { name: string; mime?: string; src?: string; size?: number; big?: number; className?: string }) {
+  const [flipped, setFlipped] = useState(false)
+  const image = fileKind(name, mime) === 'image' && !!src
+  if (!image) return <FileTypeIcon name={name} mime={mime} size={size} className={className} />
+  const s = flipped ? big : size
+  return (
+    <button type="button" className={'flip ' + (flipped ? 'on ' : '') + className} style={{ width: s, height: s }}
+      aria-pressed={flipped} aria-label={flipped ? `${name} のプレビューを閉じる` : `${name} をプレビュー`} title={flipped ? 'タップで戻す' : 'タップでプレビュー'}
+      onClick={(e) => { e.stopPropagation(); e.preventDefault(); setFlipped(!flipped); haptic('file') }}>
+      <span className="flip-in">
+        <span className="flip-face front"><FileTypeIcon name={name} mime={mime} size={size} /><span className="flip-hint ms">flip</span></span>
+        <span className="flip-face back"><img src={src} alt="" loading="lazy" draggable={false} /></span>
+      </span>
+    </button>
+  )
 }
 
 interface Pulse { side: 'pc' | 'phone'; n: number; tone: 'ok' | 'err' }
@@ -161,7 +263,7 @@ export function TransferFlight({ transfers, phoneName, onOpen }: { transfers: Tr
   return (
     <div className={'tflight' + (active.length ? ' live' : ' finished') + (dir === 'in' ? ' rev' : '')} role="status" aria-live="polite" onClick={onOpen}>
       <div className="tf-head">
-        <QuickShareIcon size={20} />
+        <QuickShareIcon size={22} tonal />
         <b>{active.length ? (dir === 'out' ? `${phoneName} に送信中` : `${phoneName} から受信中`) : errors ? '一部のファイルを送れませんでした' : '転送が完了しました'}</b>
         <span className="muted small push">{pct}%</span>
       </div>
@@ -182,6 +284,15 @@ export function TransferFlight({ transfers, phoneName, onOpen }: { transfers: Tr
           <span className="tf-dev"><Icon n="smartphone" fill /></span><span className="small ellipsis">{phoneName}</span>
         </div>
       </div>
+      {list.length > 0 && <div className="tf-drops" onClick={(e) => e.stopPropagation()}>
+        {list.slice(0, 6).map((t) => (
+          <DropIn key={t.id} id={t.id} fresh={t.dir === 'in' && isFresh(t.id)} onLand={() => { haptic('file'); setPulse((p) => ({ side: 'pc', n: p.n + 1, tone: 'ok' })) }}>
+            <span className={'tf-drop' + (t.state === 'active' ? ' busy' : t.state === 'error' ? ' err' : '')} title={t.name}>
+              <FlipTile name={t.name} mime={t.mime} src={t.preview || (t.dir === 'in' && t.state === 'done' ? t.url : undefined)} size={36} big={96} />
+            </span>
+          </DropIn>
+        ))}
+      </div>}
       <div className="tf-foot">
         {current ? <><FileTypeIcon name={current.name} mime={current.mime} size={22} /><span className="ellipsis small">{current.name}</span></> : <span className="small muted">{finishedCount} 件 完了{errors ? ` · ${errors} 件 失敗` : ''}</span>}
         <span className="small muted push">{list.length > 1 ? `${Math.min(finishedCount + 1, list.length)} / ${list.length}` : ''}</span>

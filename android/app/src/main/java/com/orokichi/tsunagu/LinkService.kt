@@ -193,6 +193,25 @@ class LinkService : Service() {
     }
 
     fun connected() = _status.value == "connected"
+
+    // ---- 「Wi-Fi を強制」 ----
+    /** The process was bound to / released from the Wi-Fi network: every socket
+     *  the WebView had may be on the wrong network now, so redial and rejoin the
+     *  lobby of this network, and tell the PC (which then tries the LAN route). */
+    fun onWifiForced() {
+        main.post {
+            js("B.kick()")
+            main.removeCallbacks(lobbyRestart); main.postDelayed(lobbyRestart, 1200)
+        }
+        sendWifiState()
+        if (connected()) scope.launch { delay(700); sendInfo() }
+    }
+    fun sendWifiState() {
+        if (!connected()) return
+        val w = WifiForce.state.value
+        send(msg("wifi_state", "force" to w.force, "enabled" to w.enabled, "connected" to w.connected,
+            "bound" to w.bound, "internet" to w.internet, "at" to w.at))
+    }
     fun rewatchMedia() = main.post { features.unwatchMedia(); features.watchMedia() }
 
     // ---- Liveness ----
@@ -236,6 +255,8 @@ class LinkService : Service() {
         instance = this
         features = Features(this)
         startFg()
+        // 「Wi-Fi を強制」: request / bind the Wi-Fi network before the WebView opens its sockets.
+        runCatching { WifiForce.init(this) }
         createWeb()
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(net)
         registerReceiver(battery, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -340,6 +361,7 @@ class LinkService : Service() {
         runCatching { contentResolver.unregisterContentObserver(smsObserver) }
         features.unwatchMedia()
         usbServer?.stop(); usbServer = null
+        runCatching { WifiForce.stop(this) }
         lanServer?.stop(); lanServer = null; lanPort = 0
         activeVia = null; _via.value = ""
         ringer?.stop()
@@ -441,6 +463,7 @@ class LinkService : Service() {
 
     // ---------------- 自動検出 (auto-discovery lobby) ----------------
     private fun onWifi(): Boolean {
+        if (WifiForce.network != null) return true
         val cm = getSystemService(ConnectivityManager::class.java) ?: return false
         val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
         return caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
@@ -580,9 +603,9 @@ class LinkService : Service() {
 
     private fun fgText(): String = if (_status.value == "connected") {
         val route = when (activeVia) {
-            "lan" -> "（同じネットワークで直接接続）"
-            "usb" -> "（USB ケーブルで接続）"
-            "cloud" -> "（クラウド経由）"
+            "lan" -> "（Wi-Fi LAN 直接）"
+            "usb" -> "（USB ケーブル）"
+            "cloud" -> if (WifiForce.network != null || WifiForce.state.value.connected) "（中継・Wi-Fi 経由）" else "（中継・モバイル通信）"
             else -> ""
         }
         "${Prefs.pcName(this)} と接続中$route"
@@ -779,6 +802,7 @@ class LinkService : Service() {
                 "location" -> sendLocation()
                 "fs" -> sendFsList(m.optString("path"))
                 "sys" -> sendSys()
+                "wifi" -> { WifiForce.refresh(this); sendWifiState() }
             }
             // ---- quick settings from the PC ----
             "sys_set" -> {
@@ -804,6 +828,14 @@ class LinkService : Service() {
             }
             // ---- the PC describes itself / reports its ring state ----
             "pc_info" -> _pc.value = m.optJSONObject("info")
+            // 「Wi-Fi を強制」 from the PC (its switch, or its saved value on connect).
+            "wifi_force" -> {
+                val on = m.optBoolean("on")
+                val at = m.optLong("at", System.currentTimeMillis())
+                withContext(Dispatchers.Main) { WifiForce.merge(this@LinkService, on, at) }
+                sendWifiState()
+            }
+            "wifi_panel" -> withContext(Dispatchers.Main) { WifiForce.openPanel(this@LinkService) }
             "pc_ring_state" -> _pcRinging.value = m.optBoolean("on")
             "mark_read" -> {
                 val tid = m.optString("threadId")

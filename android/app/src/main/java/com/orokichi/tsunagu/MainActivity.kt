@@ -374,6 +374,7 @@ fun HomeScreen(onUnpair: () -> Unit) {
             val primary: @Composable ColumnScope.() -> Unit = {
                 SectionTitle("接続")
                 StatusHero(connected, via)
+                WifiForceCard(connected, via)
                 val nearby by LinkService.nearby.collectAsState()
                 AnimatedVisibility(!connected && nearby.isNotEmpty()) {
                     NearbyCard("ほかの PC が見つかりました", "")
@@ -495,15 +496,81 @@ fun StatusHero(connected: Boolean, via: String) {
                 Text(if (connected) "接続中" else "PC を探しています", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
                 Text(if (connected) Prefs.pcName(ctx) else "PC でページを開いてください", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Black)
                 Text("コード ${Prefs.code(ctx) ?: ""}", style = MaterialTheme.typography.bodyMedium)
-                if (connected && via.isNotEmpty()) Text(
-                    when (via) {
-                        "lan" -> "同じネットワークで直接接続中"
-                        "usb" -> "USB ケーブルで接続中"
-                        else -> "クラウド経由で接続中"
-                    },
-                    style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant
+                if (connected && via.isNotEmpty()) {
+                    val wifi by WifiForce.state.collectAsState()
+                    Text("経路: " + transportLabel(via, wifi), style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
+
+/** Which way the link runs: Wi-Fi LAN direct / relay over Wi-Fi / relay over mobile data / USB. */
+fun transportLabel(via: String, w: WifiState): String = when (via) {
+    "lan" -> "Wi-Fi LAN 直接"
+    "usb" -> "USB ケーブル"
+    "cloud" -> if (w.bound || w.connected) "中継（Wi-Fi 経由）" else "中継（モバイル通信）"
+    else -> "未接続"
+}
+
+/**
+ * 「Wi-Fi を強制」: keep this app on Wi-Fi (never mobile data) and prefer the
+ * direct LAN route to the PC. Android does not let apps switch Wi-Fi on, so
+ * when it is off the system Wi-Fi panel opens instead.
+ */
+@Composable
+fun WifiForceCard(connected: Boolean, via: String) {
+    val ctx = LocalContext.current
+    val w by WifiForce.state.collectAsState()
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { WifiForce.refresh(ctx.applicationContext) }
+    val cs = MaterialTheme.colorScheme
+    val on = w.force
+    val container by androidx.compose.animation.animateColorAsState(if (on) cs.secondaryContainer else cs.surfaceContainerLowest, label = "wfc")
+    val badgeRot by androidx.compose.animation.core.animateFloatAsState(if (on) 45f else 0f,
+        androidx.compose.animation.core.spring(dampingRatio = 0.5f, stiffness = 300f), label = "wfr")
+    Card(shape = RoundedCornerShape(32.dp), colors = CardDefaults.cardColors(containerColor = container), modifier = Modifier.fillMaxWidth().animateContentSize()) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                    // Shape morph: circle ↔ cookie, spinning into place on a spring.
+                    AnimatedContent(on, transitionSpec = { scaleIn(initialScale = 0.6f) togetherWith scaleOut(targetScale = 0.6f) }, label = "wfs") { f ->
+                        Box(Modifier.fillMaxSize().rotate(badgeRot).clip(if (f) MaterialShapes.Cookie7Sided.toShape() else CircleShape)
+                            .background(if (f) cs.primary else cs.surfaceContainerHighest))
+                    }
+                    Icon(if (on) Icons.Rounded.WifiLock else Icons.Rounded.Wifi, null, tint = if (on) cs.onPrimary else cs.onSurfaceVariant)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text("Wi-Fi を強制", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(
+                        when {
+                            !on -> if (connected) "いまの経路: ${transportLabel(via, w)}" else "オンにすると Wi-Fi だけで PC とつなぎます"
+                            !w.enabled -> "Wi-Fi がオフです。パネルからオンにしてください"
+                            !w.connected -> "Wi-Fi に未接続です。PC と同じ Wi-Fi を選んでください"
+                            via == "lan" -> "Wi-Fi の LAN で PC と直接接続中（モバイル通信は使っていません）"
+                            w.bound -> "通信を Wi-Fi に固定しました。いまは ${if (connected) transportLabel(via, w) else "接続待ち"}"
+                            else -> "Wi-Fi に切り替えています…"
+                        },
+                        style = MaterialTheme.typography.bodyMedium, color = if (on) cs.onSecondaryContainer else cs.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = on, onCheckedChange = { WifiForce.set(ctx.applicationContext, it); LinkService.instance?.sendWifiState() },
+                    thumbContent = { Icon(if (on) Icons.Rounded.Check else Icons.Rounded.Close, null, Modifier.size(SwitchDefaults.IconSize)) },
                 )
             }
+            if (on || connected) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (connected) InfoPill(if (via == "lan") Icons.Rounded.Wifi else if (via == "usb") Icons.Rounded.Usb else Icons.Rounded.Cloud, transportLabel(via, w), highlight = via == "lan")
+                InfoPill(if (!w.enabled) Icons.Rounded.WifiOff else Icons.Rounded.Wifi, if (!w.enabled) "Wi-Fi オフ" else if (w.connected) "Wi-Fi 接続中" else "Wi-Fi 未接続")
+                if (on && w.bound) InfoPill(Icons.Rounded.Lock, "Wi-Fi に固定", highlight = true)
+                if (on && w.bound && !w.internet) InfoPill(Icons.Rounded.SignalWifiOff, "インターネットなし（LAN のみ）")
+            }
+            AnimatedVisibility(on && (!w.enabled || !w.connected)) {
+                FilledTonalButton(onClick = { runCatching { ctx.startActivity(WifiForce.panelIntent()) } }, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth().height(52.dp)) {
+                    Icon(Icons.Rounded.Wifi, null); Spacer(Modifier.width(8.dp)); Text("Wi-Fi のパネルを開く")
+                }
+            }
+            if (on) Text("Android ではアプリが Wi-Fi を自動でオンにできないため、オフのときはパネルを表示します。オンのときは Quick Link の通信を Wi-Fi に固定し（モバイル通信に切り替わりません）、同じ Wi-Fi の PC とは直接つなぎます。Wi-Fi にインターネットがないと中継は使えません。",
+                style = MaterialTheme.typography.bodySmall, color = cs.onSecondaryContainer.copy(alpha = 0.8f))
         }
     }
 }
@@ -615,17 +682,18 @@ fun TransfersCard(transfers: List<Transfer>) {
     val burst = transfers.filter { it.incoming == dir && now - it.started < 5 * 60_000 }.take(8)
     val showFlow = active || now - LinkService.lastTransferEnd < 5000
     AnimatedVisibility(transfers.isNotEmpty()) {
-        Card(shape = RoundedCornerShape(32.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest)) {
+        Card(shape = RoundedCornerShape(32.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest), modifier = Modifier.animateContentSize()) {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    QuickShareMark(24.dp)
+                    QuickShareMark(36.dp, tonal = true)
                     Text("Quick Share", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 }
                 AnimatedVisibility(showFlow && burst.isNotEmpty()) { TransferSummary(burst, Prefs.pcName(ctx)) }
                 transfers.take(5).forEach { t ->
+                    key(t.id) { DropIn(t.id, t.isFresh()) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         Box {
-                            FileTypeBadge(t.name, t.mime, 36.dp)
+                            FlipTile(t.name, t.mime, if (t.state == "done") t.uri else null, 40.dp, big = 140.dp)
                             Icon(if (t.incoming) Icons.Rounded.Download else Icons.Rounded.Upload, null,
                                 tint = MaterialTheme.colorScheme.onPrimary,
                                 modifier = Modifier.align(Alignment.BottomEnd).offset(4.dp, 4.dp).size(16.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary).padding(2.dp))
@@ -640,6 +708,7 @@ fun TransfersCard(transfers: List<Transfer>) {
                         }
                         if (t.incoming && t.state == "done" && t.uri != null) TextButton(onClick = { openUri(ctx, t) }) { Text("開く") }
                     }
+                    } }
                 }
             }
         }

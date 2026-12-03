@@ -20,6 +20,21 @@ export interface LanEps { ips: string[]; port: number }
 /** How this PC chooses its transport: 'auto' prefers the LAN direct route and
  *  falls back to the cloud; 'cloud' never uses the local route. */
 export type LinkMode = 'auto' | 'cloud'
+/** 「Wi-Fi を強制」 as the phone reports it (`wifi_state`). */
+export interface PhoneWifi {
+  /** The force setting is on (on the phone; the PC's switch mirrors it). */
+  force: boolean
+  /** Wi-Fi radio switched on. */
+  enabled: boolean
+  /** Associated with a Wi-Fi network. */
+  connected: boolean
+  /** The app's traffic is bound to that Wi-Fi network (bindProcessToNetwork). */
+  bound: boolean
+  /** The Wi-Fi network reaches the internet (relay / cloud works over it). */
+  internet?: boolean
+}
+/** Which way the bytes actually go, for the status line. */
+export type LinkTransport = 'lan' | 'relay-wifi' | 'relay-mobile' | 'relay' | 'usb' | 'none'
 /** Phone system controls reported by the app (クイック設定). */
 export interface Sys {
   rotate: boolean | null; canWrite: boolean
@@ -39,7 +54,9 @@ export interface FsItem { name: string; dir: boolean; size: number; time: number
 export interface LocFix { lat: number; lng: number; acc?: number | null; time: number }
 export interface Call { number: string; name?: string; type: number; time: number; duration: number }
 export interface Photo { id: string; video: boolean; time: number; thumb: string; duration?: number; name: string; size: number }
-export interface Transfer { id: string; name: string; size: number; mime: string; done: number; dir: 'in' | 'out'; state: 'active' | 'done' | 'error'; url?: string }
+export interface Transfer { id: string; name: string; size: number; mime: string; done: number; dir: 'in' | 'out'; state: 'active' | 'done' | 'error'; url?: string
+  /** Local preview of an image this PC sent (object URL of the picked file), for the flip card. */
+  preview?: string }
 export interface Clip { text: string; time: number; from: 'pc' | 'phone' }
 export interface Toast { id: number; text: string; action?: { label: string; run: () => void } }
 /** A device found by auto-discovery (same public network, see api/ip.js). */
@@ -110,6 +127,9 @@ export interface State {
   pairingWith?: { id: string; name: string } | null
   /** Round-trip of the last heartbeat, for the connection badge. */
   latency?: number | null
+  /** 「Wi-Fi を強制」: this PC's switch (persisted) and what the phone reports. */
+  forceWifi: boolean
+  phoneWifi?: PhoneWifi | null
 }
 
 const ALPHA = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -120,7 +140,7 @@ const ls = {
   del: (k: string) => localStorage.removeItem('ts.' + k),
 }
 const CHUNK = 48 * 1024
-export const APP_VERSION = '1.7.0'
+export const APP_VERSION = '1.8.0'
 /** How often the two ends ping each other, and how long silence is tolerated
  *  before the link is treated as dead (a data channel can stay "open" long
  *  after the other side is gone: Wi-Fi roamed, laptop slept, phone lost data). */
@@ -489,7 +509,7 @@ class Link {
     const params = new URLSearchParams(location.search)
     const focusNotif = params.get('notif') || undefined
     const sharedId = params.get('shared') || undefined
-    this.state = { status: 'starting', code, secret, pushState: pushSupported() ? (pushWanted() && Notification.permission === 'granted' ? 'on' : 'off') : 'unsupported', pushSynced: false, notifs: [], threads: [], sms: {}, smsMore: {}, smsBusy: {}, smsError: {}, calls: [], photos: [], photosMore: false, transfers: [], clips: JSON.parse(ls.get('clips') || '[]'), toasts: [], seed: ls.get('seed') || undefined, focusNotif, fsPath: '', fsItems: [], fsAccess: false, fsReady: false, locBusy: false, ringing: false, mode: ls.get('mode') === 'cloud' ? 'cloud' : 'auto', lanManual: parseLan(ls.get('lanManual')), lanBusy: false, usbSupported: usbSupported(), usbBusy: false, usbMessage: undefined, share: null, shareQueued: false, latency: null, nearby: [], discovery: 'off', pairingWith: null }
+    this.state = { status: 'starting', code, secret, pushState: pushSupported() ? (pushWanted() && Notification.permission === 'granted' ? 'on' : 'off') : 'unsupported', pushSynced: false, notifs: [], threads: [], sms: {}, smsMore: {}, smsBusy: {}, smsError: {}, calls: [], photos: [], photosMore: false, transfers: [], clips: JSON.parse(ls.get('clips') || '[]'), toasts: [], seed: ls.get('seed') || undefined, focusNotif, fsPath: '', fsItems: [], fsAccess: false, fsReady: false, locBusy: false, ringing: false, mode: ls.get('mode') === 'cloud' ? 'cloud' : 'auto', lanManual: parseLan(ls.get('lanManual')), lanBusy: false, usbSupported: usbSupported(), usbBusy: false, usbMessage: undefined, share: null, shareQueued: false, latency: null, nearby: [], discovery: 'off', pairingWith: null, forceWifi: ls.get('forceWifi') === '1', phoneWifi: null }
     void this.start()
     // If we already know the phone's LAN endpoints (learned during a previous
     // pairing), try the direct route right away; keep retrying while offline
@@ -984,7 +1004,10 @@ class Link {
     }
     this.learnLan(hello.lan)
     this.set({ status: 'connected', via: c.kind, device: { name: hello.name, model: hello.model, android: hello.android }, seed: hello.seed || this.state.seed, pending: undefined, usbMessage: undefined })
-    for (const what of ['info', 'notifs', 'media', 'threads', 'calls', 'sys']) this.send({ t: 'get', what })
+    for (const what of ['info', 'notifs', 'media', 'threads', 'calls', 'sys', 'wifi']) this.send({ t: 'get', what })
+    // 「Wi-Fi を強制」: hand over this PC's setting; the phone keeps the newer one.
+    const fwAt = Number(ls.get('forceWifiAt') || 0)
+    if (fwAt) this.send({ t: 'wifi_force', on: this.state.forceWifi, at: fwAt })
     this.getPhotos(true)
     // (Re)register the Web Push subscription with this pairing and flush any
     // replies that were queued while the page was closed.
@@ -1179,6 +1202,49 @@ class Link {
     }
   }
 
+  // ---------------- 「Wi-Fi を強制」 ----------------
+  /** Turn 「Wi-Fi を強制」 on or off here; the phone gets the same setting (the
+   *  newer change wins when both sides changed it while apart). */
+  setForceWifi(on: boolean) {
+    const at = Date.now()
+    ls.set('forceWifi', on ? '1' : '0'); ls.set('forceWifiAt', String(at))
+    this.set({ forceWifi: on, phoneWifi: this.state.phoneWifi ? { ...this.state.phoneWifi, force: on } : this.state.phoneWifi })
+    if (on && this.state.mode === 'cloud') this.setMode('auto')
+    if (this.conn?.open) this.send({ t: 'wifi_force', on, at })
+    if (on) { this.lanFailures = 0; this.lanAttemptAt = 0; void this.tryLan() }
+    this.toast(on ? 'Wi-Fi を強制: 同じ Wi-Fi の直接接続を優先します' : 'Wi-Fi の強制をオフにしました')
+  }
+  /** Ask the phone to show its Wi-Fi panel (Android cannot switch Wi-Fi on by itself). */
+  openPhoneWifi() {
+    if (!this.conn?.open) { this.toast('スマホが接続されていません'); return }
+    this.send({ t: 'wifi_panel' })
+    this.toast('スマホに Wi-Fi の設定パネルを表示します')
+  }
+  /** Which way the link actually runs now. */
+  transport(): LinkTransport {
+    const s = this.state
+    if (s.status !== 'connected' || !s.via) return 'none'
+    if (s.via === 'usb') return 'usb'
+    if (s.via === 'lan') return 'lan'
+    const net = s.info?.net || ''
+    if (s.phoneWifi?.bound || net === 'Wi-Fi' || net === '有線') return 'relay-wifi'
+    if (net === 'モバイル通信') return 'relay-mobile'
+    return 'relay'
+  }
+  private onWifiState(m: any) {
+    const w: PhoneWifi = { force: !!m.force, enabled: !!m.enabled, connected: !!m.connected, bound: !!m.bound, internet: m.internet == null ? undefined : !!m.internet }
+    const localAt = Number(ls.get('forceWifiAt') || 0)
+    const remoteAt = Number(m.at || 0)
+    let force = this.state.forceWifi
+    if (remoteAt > localAt && w.force !== force) {
+      force = w.force
+      ls.set('forceWifi', force ? '1' : '0'); ls.set('forceWifiAt', String(remoteAt))
+    }
+    this.set({ phoneWifi: w, forceWifi: force })
+    // The phone just got onto Wi-Fi (or bound to it): try the direct route now.
+    if (force && w.connected && this.conn?.kind === 'cloud') { this.lanFailures = 0; this.lanAttemptAt = 0; void this.tryLan() }
+  }
+
   /** 設定: remember a manually typed LAN endpoint (e.g. a fixed IP the phone
    *  never announces) and try it right away. */
   setManualLan(ip: string, port: number): boolean {
@@ -1246,7 +1312,8 @@ class Link {
     const targets = this.lanTargets(); if (!targets.length) return
     // A failing network should not be hammered on every health tick: back off
     // from 5s up to a minute, and reset the moment a probe succeeds.
-    const wait = Math.min(60000, 5000 * Math.pow(1.5, this.lanFailures))
+    // With 「Wi-Fi を強制」 the direct route is retried at least every 10 s.
+    const wait = Math.min(this.state.forceWifi ? 10000 : 60000, 5000 * Math.pow(1.5, this.lanFailures))
     if (Date.now() - this.lanAttemptAt < wait) return
     this.lanAttemptAt = Date.now()
     this.lanTrying = true
@@ -1463,6 +1530,7 @@ class Link {
       case 'pong': break
       case 'info': this.set({ info: m.info, ...(m.info?.sys ? { sys: m.info.sys } : {}) }); this.learnLan(m.info?.lan); break
       case 'sys': this.set({ sys: m.sys }); break
+      case 'wifi_state': this.onWifiState(m); break
       case 'sys_err': this.toast(m.text || '操作できませんでした'); if (m.sys) this.set({ sys: m.sys }); break
       // ---- phone → PC ----
       case 'pc_get': this.send({ t: 'pc_info', info: this.pcInfo() }); break
@@ -1641,7 +1709,7 @@ class Link {
     if (!c?.open) { this.toast('スマホが接続されていません'); return }
     for (const file of Array.from(files)) {
       const id = rand(10)
-      const t: Transfer = { id, name: file.name, size: file.size, mime: file.type, done: 0, dir: 'out', state: 'active' }
+      const t: Transfer = { id, name: file.name, size: file.size, mime: file.type, done: 0, dir: 'out', state: 'active', preview: file.type.startsWith('image/') && file.size < 40e6 ? URL.createObjectURL(file) : undefined }
       this.set({ transfers: [t, ...this.state.transfers] })
       this.send({ t: 'file_start', id, name: file.name, size: file.size, mime: file.type || 'application/octet-stream' })
       try {
@@ -1721,7 +1789,7 @@ class Link {
     if (!c?.open) { this.toast('スマホが接続されていません'); return }
     for (const file of Array.from(files)) {
       const id = rand(10)
-      const t: Transfer = { id, name: file.name, size: file.size, mime: file.type, done: 0, dir: 'out', state: 'active' }
+      const t: Transfer = { id, name: file.name, size: file.size, mime: file.type, done: 0, dir: 'out', state: 'active', preview: file.type.startsWith('image/') && file.size < 40e6 ? URL.createObjectURL(file) : undefined }
       this.set({ transfers: [t, ...this.state.transfers] })
       this.send({ t: 'fs_put_start', id, dir, name: file.name, size: file.size, mime: file.type || 'application/octet-stream' })
       try {

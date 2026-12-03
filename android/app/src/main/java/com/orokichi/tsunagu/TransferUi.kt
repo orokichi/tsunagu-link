@@ -27,6 +27,25 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.material.icons.rounded.Flip
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.rounded.WifiOff
+import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -66,6 +85,9 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.MaterialShapes
+import androidx.compose.material3.toShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearWavyProgressIndicator
@@ -111,11 +133,115 @@ import kotlin.math.sin
 
 /* ---------------- Quick Share mark & file-type icons ---------------- */
 
-/** The official Quick Share mark (blue disc, two white arrows), in its own colours. */
+/**
+ * Quick Share: the two exchange arrows of the Quick Share mark, drawn like every
+ * other icon — a glyph in the current content colour (dynamic colour), or
+ * `tonal`: on a secondary-container disc, the same treatment as the other badges.
+ */
 @Composable
-fun QuickShareMark(size: Dp, modifier: Modifier = Modifier) {
-    Image(painterResource(R.drawable.ic_quick_share), contentDescription = null, modifier = modifier.size(size))
+fun QuickShareMark(size: Dp, modifier: Modifier = Modifier, tonal: Boolean = false, tint: Color = Color.Unspecified) {
+    val cs = MaterialTheme.colorScheme
+    if (tonal) {
+        Box(modifier.size(size).clip(CircleShape).background(cs.secondaryContainer), contentAlignment = Alignment.Center) {
+            Icon(painterResource(R.drawable.ic_quick_share), null, tint = cs.onSecondaryContainer, modifier = Modifier.size(size * 0.62f))
+        }
+    } else {
+        Icon(painterResource(R.drawable.ic_quick_share), null, modifier = modifier.size(size),
+            tint = if (tint == Color.Unspecified) LocalContentColor.current else tint)
+    }
 }
+
+/* ---------------- 受信アニメーション: 上から落ちてくるファイル ---------------- */
+
+/**
+ * A received file card that falls in from the top and lands with a spring
+ * (bounce + a little squash), with a haptic tap at the moment it first touches
+ * down. Only new transfers fall (`fresh`); everything else is drawn in place,
+ * so recomposition and scrolling never replay it.
+ */
+@Composable
+fun DropIn(key: String, fresh: Boolean, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val density = LocalDensity.current
+    val fall = with(density) { 220.dp.toPx() }
+    val y = remember(key) { Animatable(if (fresh) -1f else 0f) }
+    val tilt = remember(key) { if (key.hashCode() % 2 == 0) 10f else -10f }
+    LaunchedEffect(key) {
+        if (y.value == 0f) return@LaunchedEffect
+        var landed = false
+        y.animateTo(0f, spring(dampingRatio = 0.42f, stiffness = Spring.StiffnessLow)) {
+            if (!landed && value >= 0f) { landed = true; Haptics.land(ctx) }
+        }
+    }
+    Box(modifier.graphicsLayer {
+        val v = y.value
+        translationY = v * fall
+        alpha = if (v < -0.85f) ((1f + v) / 0.15f).coerceIn(0f, 1f) else 1f
+        rotationZ = v * tilt
+        // Squash on impact: v > 0 is the overshoot past the landing spot.
+        val squash = (v * 1.4f).coerceIn(0f, 0.12f)
+        scaleY = 1f - squash; scaleX = 1f + squash * 0.6f
+        transformOrigin = TransformOrigin(0.5f, 1f)
+    }) { content() }
+}
+
+/** A transfer is "fresh" (falls in) for its first moments only. */
+fun Transfer.isFresh() = incoming && System.currentTimeMillis() - started < 1500
+
+/* ---------------- 画像: タップでカードが裏返ってプレビュー ---------------- */
+
+/**
+ * The file's type tile. For an image that exists on this phone, tapping flips
+ * the tile over in 3D (spring) to reveal a preview of the picture, growing to
+ * `big`; tap again to flip back. Other files draw the plain tile.
+ */
+@Composable
+fun FlipTile(name: String, mime: String, uri: String?, size: Dp, big: Dp = 120.dp, modifier: Modifier = Modifier) {
+    val isImage = fileKind(name, mime) == "image" && uri != null
+    if (!isImage) { FileTypeBadge(name, mime, size, modifier); return }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    var flipped by remember(uri) { mutableStateOf(false) }
+    var bmp by remember(uri) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(uri, flipped) {
+        if (!flipped || bmp != null || uri == null) return@LaunchedEffect
+        bmp = withContext(Dispatchers.IO) { loadPreview(ctx, Uri.parse(uri), 512)?.asImageBitmap() }
+    }
+    val rot by animateFloatAsState(if (flipped) 180f else 0f, spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessMediumLow), label = "flip")
+    val side by animateDpAsState(if (flipped) big else size, spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessMedium), label = "side")
+    val density = LocalDensity.current.density
+    val cs = MaterialTheme.colorScheme
+    Box(
+        modifier.size(side)
+            .graphicsLayer { rotationY = rot; cameraDistance = 14f * density }
+            .clip(RoundedCornerShape(if (rot > 90f) 20.dp else size * 0.28f))
+            .clickable { flipped = !flipped; Haptics.file(ctx) },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (rot <= 90f) {
+            FileTypeBadge(name, mime, side)
+            Icon(Icons.Rounded.Flip, null, tint = cs.onPrimary,
+                modifier = Modifier.align(Alignment.TopEnd).padding(2.dp).size(14.dp).clip(CircleShape).background(cs.primary).padding(2.dp))
+        } else {
+            // The back face: un-mirror it so the picture reads the right way round.
+            Box(Modifier.fillMaxSize().graphicsLayer { rotationY = 180f }.background(cs.surfaceContainerHighest), contentAlignment = Alignment.Center) {
+                val b = bmp
+                if (b != null) Image(b, contentDescription = name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                else LoadingIndicator(Modifier.size(side * 0.4f))
+            }
+        }
+    }
+}
+
+/** A downscaled bitmap of an image (content:// or file://), for the flip preview. */
+fun loadPreview(c: Context, uri: Uri, max: Int): android.graphics.Bitmap? = runCatching {
+    val src = android.graphics.ImageDecoder.createSource(c.contentResolver, uri)
+    android.graphics.ImageDecoder.decodeBitmap(src) { dec, info, _ ->
+        val w = info.size.width; val h = info.size.height
+        val s = minOf(1f, max.toFloat() / maxOf(w, h).coerceAtLeast(1))
+        dec.setTargetSize((w * s).toInt().coerceAtLeast(1), (h * s).toInt().coerceAtLeast(1))
+        dec.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+    }
+}.getOrNull()
 
 private fun kindStyle(kind: String): Pair<ImageVector, Color> = when (kind) {
     "pdf" -> Icons.Rounded.PictureAsPdf to Color(0xFFD93025)
@@ -239,7 +365,7 @@ fun TransferSummary(transfers: List<Transfer>, pcName: String) {
     val current = active.firstOrNull()
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            QuickShareMark(22.dp)
+            QuickShareMark(28.dp, tonal = true)
             Text(
                 when {
                     active.isNotEmpty() && incoming -> "$pcName から受信中"
@@ -346,12 +472,13 @@ private fun OverlayContent(onClose: () -> Unit) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val transfers by LinkService.transfers.collectAsState()
     val req by LinkService.pairRequest.collectAsState()
+    val wifiPrompt by WifiForce.prompt.collectAsState()
     val pcName = Prefs.pcName(ctx)
     // The files of this burst: incoming, newest first (the list keeps the last 20).
     val burst = transfers.filter { it.incoming && System.currentTimeMillis() - it.started < 10 * 60_000 }.take(8)
     val active = burst.any { it.state == "active" }
-    LaunchedEffect(active, req, burst.size) {
-        if (!active && req == null) { delay(if (burst.isEmpty()) 300 else 7000); onClose() }
+    LaunchedEffect(active, req, burst.size, wifiPrompt) {
+        if (!active && req == null && !wifiPrompt) { delay(if (burst.isEmpty()) 300 else 7000); onClose() }
     }
     val cs = MaterialTheme.colorScheme
     val shown = remember { MutableTransitionState(false).apply { targetState = true } }
@@ -365,9 +492,31 @@ private fun OverlayContent(onClose: () -> Unit) {
             ) {
                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     val r = req
-                    if (r != null) {
+                    if (wifiPrompt && r == null) {
+                        // 「Wi-Fi を強制」: Wi-Fi is off. A tap on this (visible) window may
+                        // open the system Wi-Fi panel even though the app is in the background.
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Box(Modifier.size(44.dp).clip(MaterialShapes.Cookie9Sided.toShape()).background(cs.tertiaryContainer), contentAlignment = Alignment.Center) {
+                                Icon(Icons.Rounded.WifiOff, null, tint = cs.onTertiaryContainer)
+                            }
+                            Column(Modifier.weight(1f)) {
+                                Text("Wi-Fi をオンにしてください", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                Text("$pcName との接続で「Wi-Fi を強制」がオンです。Android ではアプリが Wi-Fi をオンにできないため、パネルから切り替えてください。",
+                                    style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            TextButton(onClick = { WifiForce.dismissPrompt(); onClose() }, modifier = Modifier.weight(1f)) { Text("あとで") }
+                            Button(onClick = {
+                                runCatching { ctx.startActivity(WifiForce.panelIntent()) }
+                                WifiForce.dismissPrompt(); onClose()
+                            }, shapes = ButtonDefaults.shapes(), modifier = Modifier.weight(1f)) {
+                                Icon(Icons.Rounded.Wifi, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Wi-Fi をオン")
+                            }
+                        }
+                    } else if (r != null) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            QuickShareMark(28.dp)
+                            QuickShareMark(40.dp, tonal = true)
                             Column(Modifier.weight(1f)) {
                                 Text("${r.name} と接続しますか？", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                                 Text(r.desc.ifEmpty { "同じ Wi-Fi の PC から接続のリクエストがあります" }, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
@@ -383,8 +532,9 @@ private fun OverlayContent(onClose: () -> Unit) {
                             IconButton(onClick = { TransferOverlay.dismissed = true; onClose() }) { Icon(Icons.Rounded.Close, "閉じる") }
                         }
                         burst.take(4).forEach { t ->
+                            androidx.compose.runtime.key(t.id) { DropIn(t.id, t.isFresh()) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                FileTypeBadge(t.name, t.mime, 28.dp)
+                                FlipTile(t.name, t.mime, if (t.state == "done") t.uri else null, 32.dp, big = 132.dp)
                                 Column(Modifier.weight(1f)) {
                                     Text(t.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text(when (t.state) { "active" -> "受信中 ${pctOf(t)}%"; "done" -> "ダウンロード/Tsunagu に保存"; else -> "失敗しました" },
@@ -394,6 +544,7 @@ private fun OverlayContent(onClose: () -> Unit) {
                                     Icon(Icons.Rounded.OpenInNew, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("開く")
                                 }
                             }
+                            } }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             FilledTonalButton(onClick = { openDownloads(ctx); onClose() }, modifier = Modifier.weight(1f)) {
