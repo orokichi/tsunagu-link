@@ -72,6 +72,9 @@ class LinkService : Service() {
         @Volatile var appVisible: Boolean = false
         /** Messages per page; older pages are fetched as the PC scrolls back. */
         const val SMS_PAGE = 60
+        /** Silence after which the PC page no longer counts as live for
+         *  notifications (it pings every 4 s; 3 missed pings). */
+        const val PC_LIVE_MS = 12_000L
 
         fun start(c: Context) {
             c.startForegroundService(Intent(c, LinkService::class.java))
@@ -557,7 +560,7 @@ class LinkService : Service() {
                 val ok = sub != null && withContext(Dispatchers.IO) {
                     runCatching { WebPushStore.saveSubscription(this@LinkService, token, sub) }.getOrDefault(false)
                 }
-                send(msg("push_state", "subscribed" to ok, "endpoint" to (sub?.optString("endpoint") ?: "")))
+                send(pushStatus(ok, sub?.optString("endpoint") ?: ""))
             }
             "push_unsubscribe" -> {
                 val token = m.optString("pcToken").ifEmpty { Prefs.token(this) }
@@ -565,7 +568,17 @@ class LinkService : Service() {
                 withContext(Dispatchers.IO) {
                     runCatching { WebPushStore.removeSubscription(this@LinkService, token, endpoint) }
                 }
-                send(msg("push_state", "subscribed" to false, "endpoint" to endpoint))
+                send(pushStatus(false, endpoint))
+            }
+            // 「テスト通知を送る」 on the PC: a real push through the push service,
+            // answered with the HTTP status so both ends can show what happened.
+            "push_test" -> {
+                val endpoint = m.optString("endpoint")
+                val status = withContext(Dispatchers.IO) {
+                    runCatching { WebPushSender.sendTest(this@LinkService, endpoint) }.getOrDefault(-1)
+                }
+                send(msg("push_result", "status" to status, "last" to (WebPushStore.lastResult(this) ?: JSONObject.NULL),
+                    "count" to WebPushStore.subscriptions(this).size))
             }
             "get" -> when (m.optString("what")) {
                 "info" -> sendInfo()
@@ -912,15 +925,42 @@ class LinkService : Service() {
         send(msg("clip", "text" to text))
     }
 
+    /**
+     * True only while the PC page is demonstrably there: a transport is up AND
+     * something arrived from it recently (the page pings every 4 s). A WebRTC
+     * channel can stay "open" for a long time after the PC window was closed,
+     * the lid shut or the Wi-Fi changed — the liveness watchdog tolerates up to
+     * 90 s of silence before it redials — and a notification sent into such a
+     * channel was simply lost. USB is a cable: its socket closes with the PC.
+     */
+    fun pcLive(): Boolean =
+        connected() && (activeVia == "usb" || System.currentTimeMillis() - lastRxAt < PC_LIVE_MS)
+
     fun onNotification(item: JSONObject, fresh: Boolean) {
-        if (fresh && !connected()) {
-            // The PC page is not live: deliver through Web Push instead, so
-            // the two paths never show the same notification twice. Sending
-            // does network I/O, so it runs off the listener thread.
+        val live = pcLive()
+        if (fresh && !live) {
+            // The PC page is closed (or silent): deliver through Web Push, which
+            // wakes the browser's service worker and shows an OS notification
+            // with the app closed. Network I/O, so it runs off the listener thread.
             scope.launch(Dispatchers.IO) { runCatching { WebPushSender.sendToAll(this@LinkService, item) } }
-            return
         }
-        send(msg("notif", "item" to item, "fresh" to fresh))
+        // Still hand it to a (possibly half-dead) live link for the PC's list.
+        // Both paths use the notification key as the tag, so the PC shows it once.
+        if (connected()) send(msg("notif", "item" to item, "fresh" to (fresh && live)))
+    }
+
+    /** What the phone knows about Web Push for the PC (count + last result). */
+    fun pushStatus(subscribed: Boolean, endpoint: String) = msg("push_state",
+        "subscribed" to subscribed, "endpoint" to endpoint,
+        "count" to WebPushStore.subscriptions(this).size,
+        "last" to (WebPushStore.lastResult(this) ?: JSONObject.NULL))
+
+    /** 「テスト通知」 from the phone's own screen. */
+    fun pushTestFromPhone(done: (Int) -> Unit) {
+        scope.launch(Dispatchers.IO) {
+            val r = runCatching { WebPushSender.sendTest(this@LinkService) }.getOrDefault(-1)
+            withContext(Dispatchers.Main) { done(r) }
+        }
     }
     fun onNotificationRemoved(key: String) = send(msg("notif_rm", "key" to key))
     fun onMedia(state: JSONObject?) = send(msg("media", "state" to state))

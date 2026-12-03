@@ -65,9 +65,13 @@ export interface RemoteInfo {
 export const REMOTE_OFF: RemoteInfo = { acc: false, mirror: 'off', mode: '', w: 0, h: 0, fps: 0 }
 
 export type PushState = 'unsupported' | 'off' | 'on' | 'blocked' | 'busy' | 'error'
+export interface PushResult { status: number; time: number; host?: string; error?: string }
 export interface State {
   status: Status; code: string; secret: string; error?: string
   pushState: PushState; pushSynced: boolean
+  /** What the phone last heard from the push service (HTTP status), and how
+   *  many browsers it can reach while their Quick Link window is closed. */
+  pushLast?: PushResult | null; pushCount?: number; pushTesting?: boolean
   device?: Device; info?: Info; seed?: string; via?: Via
   notifs: Notif[]; media?: Media | null
   threads: Thread[]; sms: Record<string, Sms[]>
@@ -107,8 +111,6 @@ export interface State {
   share?: SharedEntry | null
   /** Kept until it can be sent (the phone was not connected yet). */
   shareQueued?: boolean
-  /** Experimental 「Googlebook OS」 desktop UI (設定 → 実験的な機能). */
-  bookUi?: boolean
   /** Round-trip of the last heartbeat, for the connection badge. */
   latency?: number | null
   /** スマホ操作（リモート／ミラーリング）の状態. */
@@ -123,7 +125,7 @@ const ls = {
   del: (k: string) => localStorage.removeItem('ts.' + k),
 }
 const CHUNK = 48 * 1024
-export const APP_VERSION = '1.5.1'
+export const APP_VERSION = '1.6.0'
 /** How often the two ends ping each other, and how long silence is tolerated
  *  before the link is treated as dead (a data channel can stay "open" long
  *  after the other side is gone: Wi-Fi roamed, laptop slept, phone lost data). */
@@ -157,6 +159,18 @@ function unb64(s: string) { const bin = atob(s); const u = new Uint8Array(bin.le
 // ---------------------------------------------------------------------------
 export const pushSupported = () =>
   typeof window !== 'undefined' && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window
+
+/** Closed-window notifications are ON by default: the only opt-out is the
+ *  user turning them off (stored as '0'). They still need the browser's
+ *  notification permission, which only a click may ask for. */
+const pushWanted = () => ls.get('push') !== '0'
+
+/** The phone's VAPID key, kept where the service worker can read it so it can
+ *  re-subscribe on its own after `pushsubscriptionchange` (Chrome does not
+ *  always pass the old subscription's options). */
+async function rememberVapid(key: string) {
+  try { const c = await caches.open('quicklink-meta'); await c.put('/__meta/vapid', new Response(key)) } catch {}
+}
 
 function urlB64ToUint8Array(s: string) {
   const pad = '='.repeat((4 - (s.length % 4)) % 4)
@@ -474,7 +488,7 @@ class Link {
     const params = new URLSearchParams(location.search)
     const focusNotif = params.get('notif') || undefined
     const sharedId = params.get('shared') || undefined
-    this.state = { status: 'starting', code, secret, pushState: pushSupported() ? (ls.get('push') === '1' ? 'on' : 'off') : 'unsupported', pushSynced: false, notifs: [], threads: [], sms: {}, smsMore: {}, smsBusy: {}, smsError: {}, calls: [], photos: [], photosMore: false, transfers: [], clips: JSON.parse(ls.get('clips') || '[]'), toasts: [], seed: ls.get('seed') || undefined, focusNotif, fsPath: '', fsItems: [], fsAccess: false, fsReady: false, locBusy: false, ringing: false, mode: ls.get('mode') === 'cloud' ? 'cloud' : 'auto', lanManual: parseLan(ls.get('lanManual')), lanBusy: false, usbSupported: usbSupported(), usbBusy: false, usbMessage: undefined, share: null, shareQueued: false, bookUi: ls.get('bookui') !== '0', latency: null, remote: REMOTE_OFF }
+    this.state = { status: 'starting', code, secret, pushState: pushSupported() ? (pushWanted() && Notification.permission === 'granted' ? 'on' : 'off') : 'unsupported', pushSynced: false, notifs: [], threads: [], sms: {}, smsMore: {}, smsBusy: {}, smsError: {}, calls: [], photos: [], photosMore: false, transfers: [], clips: JSON.parse(ls.get('clips') || '[]'), toasts: [], seed: ls.get('seed') || undefined, focusNotif, fsPath: '', fsItems: [], fsAccess: false, fsReady: false, locBusy: false, ringing: false, mode: ls.get('mode') === 'cloud' ? 'cloud' : 'auto', lanManual: parseLan(ls.get('lanManual')), lanBusy: false, usbSupported: usbSupported(), usbBusy: false, usbMessage: undefined, share: null, shareQueued: false, latency: null, remote: REMOTE_OFF }
     void this.start()
     // If we already know the phone's LAN endpoints (learned during a previous
     // pairing), try the direct route right away; keep retrying while offline
@@ -495,6 +509,8 @@ class Link {
       }
       else if (d.type === 'push_queue_changed') void this.drainOfflineQueue()
       else if (d.type === 'focus_notif' && d.key) this.set({ focusNotif: d.key })
+      // A push arrived while this window was focused: show it here instead of as an OS notification.
+      else if (d.type === 'push_seen' && d.title) this.toast(d.body ? `${d.title}: ${String(d.body).slice(0, 120)}` : d.title)
     })
     void this.refreshPushState()
     void this.drainOfflineQueue()
@@ -729,7 +745,7 @@ class Link {
     // A new pairing code invalidates the old pairing: drop the Web Push
     // subscription too (the phone discards it with the old token as well).
     // It can be re-enabled after the new pairing connects.
-    void this.disablePush()
+    void this.dropPushSubscription()
     this.vapid = undefined; this.pcToken = ''
     const code = rand(6), secret = rand(20); ls.set('code', code); ls.set('secret', secret); ls.set('trusted', '[]'); ls.del('lan')
     this.conn?.close(); this.pendingLan?.close(); this.set({ code, secret, status: 'starting', device: undefined, via: undefined, pushSynced: false }); void this.start()
@@ -794,7 +810,8 @@ class Link {
     // Content that was waiting for the phone (a share received while it was
     // offline, or one sent before the connection came back) goes out now.
     if (this.queuedShare) setTimeout(() => void this.flushQueuedShare(), 900)
-    if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission()
+    // The notification permission is asked from a click (ホームの「通知をオンにする」),
+    // never here: Chrome quietly blocks prompts that no gesture asked for.
   }
 
   send(m: any) { if (this.conn?.open) this.conn.send(m) }
@@ -803,13 +820,15 @@ class Link {
     setTimeout(() => this.set({ toasts: this.state.toasts.filter((t) => t.id !== id) }), action ? 8000 : 3500)
   }
   clearFocusNotif() { if (this.state.focusNotif) this.set({ focusNotif: undefined }) }
+  /** Open one notification (search result, desktop notification click). */
+  focusNotification(key: string) { this.set({ focusNotif: key }) }
 
   // ---------------- Web Push （閉じていても通知） ----------------
   /** Reflect the browser-side subscription state (permission + saved intent). */
   private async refreshPushState() {
     if (!pushSupported()) { this.set({ pushState: 'unsupported' }); return }
     if (Notification.permission === 'denied') { this.set({ pushState: 'blocked' }); return }
-    if (ls.get('push') !== '1') { this.set({ pushState: 'off' }); return }
+    if (!pushWanted() || Notification.permission !== 'granted') { this.set({ pushState: 'off' }); return }
     this.set({ pushState: 'on' })
     try {
       const reg = await Promise.race([
@@ -822,25 +841,31 @@ class Link {
     if (this.conn?.open) void this.syncPushSubscription()
   }
 
-  /** User action: turn closed-app notifications on (asks permission if needed). */
+  /** User action (a click): allow notifications and receive them with the app closed. */
   async enablePush() {
     if (!pushSupported()) { this.set({ pushState: 'unsupported' }); this.toast('このブラウザは Web Push に対応していません'); return }
     this.set({ pushState: 'busy' })
     try {
       let perm = Notification.permission
       if (perm === 'default') perm = await Notification.requestPermission()
-      if (perm !== 'granted') { this.set({ pushState: 'blocked' }); this.toast('ブラウザ通知が許可されていません'); return }
+      if (perm !== 'granted') { this.set({ pushState: perm === 'denied' ? 'blocked' : 'off' }); this.toast('ブラウザの通知が許可されませんでした'); return }
       ls.set('push', '1')
       const ok = await this.syncPushSubscription()
-      if (ok) { this.set({ pushState: 'on' }); this.toast(this.conn?.open ? '閉じていても通知を受け取ります' : '有効にしました（スマホ接続時に登録されます）') }
-      else if (!this.vapid) { this.set({ pushState: 'on' }); this.toast('有効にしました（スマホ接続時に登録されます）') }
-      else { this.set({ pushState: 'error' }); this.toast('Push購読の作成に失敗しました') }
-    } catch { this.set({ pushState: 'error' }); this.toast('Push購読の作成に失敗しました') }
+      if (ok) { this.set({ pushState: 'on' }); this.toast(this.conn?.open ? 'アプリを閉じていても通知を受け取ります' : '有効にしました（スマホにつながった時点で登録します）') }
+      else if (!this.vapid) { this.set({ pushState: 'on' }); this.toast('有効にしました（スマホにつながった時点で登録します）') }
+      else { this.set({ pushState: 'error' }); this.toast('プッシュ通知の登録に失敗しました') }
+    } catch { this.set({ pushState: 'error' }); this.toast('プッシュ通知の登録に失敗しました') }
   }
 
   /** User action: turn closed-app notifications off and drop the subscription. */
   async disablePush() {
-    ls.del('push')
+    ls.set('push', '0')
+    await this.dropPushSubscription()
+    this.set({ pushState: pushSupported() ? 'off' : 'unsupported', pushSynced: false })
+  }
+
+  /** Remove this browser's subscription here and on the phone. */
+  private async dropPushSubscription() {
     const ep = this.pushEndpoint
     if (this.conn?.open && ep) this.send({ t: 'push_unsubscribe', pcToken: this.pcToken, endpoint: ep })
     try {
@@ -852,7 +877,16 @@ class Link {
       }
     } catch {}
     this.pushEndpoint = ''
-    this.set({ pushState: pushSupported() ? 'off' : 'unsupported', pushSynced: false })
+    this.set({ pushSynced: false })
+  }
+
+  /** 「テスト通知を送る」: the phone sends a real Web Push to this browser and
+   *  reports the push service's answer. Close the window to see it arrive. */
+  testPush() {
+    if (!this.conn?.open) { this.toast('スマホに接続してから試してください'); return }
+    this.set({ pushTesting: true })
+    this.send({ t: 'push_test', endpoint: this.pushEndpoint })
+    window.setTimeout(() => { if (this.state.pushTesting) this.set({ pushTesting: false }) }, 20000)
   }
 
   /** Create (or reuse) the browser subscription for the phone's VAPID key and
@@ -860,15 +894,12 @@ class Link {
    *  subscription could be produced (e.g. VAPID key not known yet). */
   private async syncPushSubscription(): Promise<boolean> {
     if (!pushSupported()) { this.set({ pushState: 'unsupported' }); return false }
-    if (ls.get('push') !== '1') {
-      this.set({ pushState: Notification.permission === 'denied' ? 'blocked' : 'off' })
-      return false
-    }
     if (Notification.permission === 'denied') { this.set({ pushState: 'blocked' }); return false }
-    if (Notification.permission !== 'granted') { this.set({ pushState: 'off' }); return false }
+    if (!pushWanted() || Notification.permission !== 'granted') { this.set({ pushState: 'off' }); return false }
     this.set({ pushState: 'on' })
     await this.drainOfflineQueue() // adopt a subscription rotated by the SW, if any
     if (!this.vapid) return false
+    void rememberVapid(this.vapid)
     let sub: PushSubscription | null = null
     try {
       const reg = await navigator.serviceWorker.ready
@@ -1207,6 +1238,12 @@ class Link {
         if (actions.length >= 2) break
         actions.push({ action: 'a' + i, title: t })
       }
+      // The phone may also have pushed this one (when the link looked silent):
+      // the same tag with the same text is already on screen — don't alert twice.
+      if (rich?.key) {
+        const shown = await reg.getNotifications({ tag: rich.key }).catch(() => [] as Notification[])
+        if (shown.some((n) => n.body === body)) return
+      }
       await reg.showNotification(title, {
         body, icon, tag: rich?.key, renotify: !!rich?.key,
         data: { key: rich?.url ? '' : rich?.key || '', url: rich?.url },
@@ -1276,8 +1313,18 @@ class Link {
         break
       }
       case 'push_state': {
-        if (m.subscribed) { if (m.endpoint) this.pushEndpoint = m.endpoint; this.set({ pushState: 'on', pushSynced: true }) }
-        else this.set({ pushSynced: false })
+        const extra = { pushLast: m.last && typeof m.last === 'object' ? m.last as PushResult : this.state.pushLast, pushCount: typeof m.count === 'number' ? m.count : this.state.pushCount }
+        if (m.subscribed) { if (m.endpoint) this.pushEndpoint = m.endpoint; this.set({ pushState: 'on', pushSynced: true, ...extra }) }
+        else this.set({ pushSynced: false, ...extra })
+        break
+      }
+      case 'push_result': {
+        const st = Number(m.status)
+        this.set({ pushTesting: false, pushLast: m.last && typeof m.last === 'object' ? m.last as PushResult : { status: st, time: Date.now() }, pushCount: typeof m.count === 'number' ? m.count : this.state.pushCount })
+        this.toast(st >= 200 && st < 300 ? 'テスト通知を送りました。届かない場合はブラウザ／OS の通知設定を確認してください'
+          : st === 0 ? 'スマホにこのブラウザが登録されていません（通知をオンにして再接続してください）'
+          : st < 0 ? 'スマホからプッシュサービスに接続できませんでした' : `プッシュサービスがエラーを返しました（HTTP ${st}）`)
+        if (st === 403 || st === 404 || st === 410) { this.pushEndpoint = ''; void this.syncPushSubscription() }
         break
       }
       case 'notifs': this.set({ notifs: m.items || [], notifsError: m.error || undefined }); break
@@ -1558,32 +1605,6 @@ class Link {
   }
 
   clearTransfers() { this.set({ transfers: this.state.transfers.filter((t) => t.state === 'active') }) }
-
-  /** Ask the phone for fresh data and resolve once the matching state changed
-   *  (or after `ms`). The AI assistant reads through this so its answers
-   *  describe the phone as it is right now, not as it was at connect time. */
-  async requestState(what: 'info' | 'notifs' | 'threads' | 'sys' | 'calls' | 'photos' | 'location' | 'remote', ms = 5000): Promise<boolean> {
-    if (!this.conn?.open) return false
-    const key = what as keyof State
-    const before = JSON.stringify(this.state[key] ?? null)
-    this.send({ t: 'get', what })
-    const t0 = Date.now()
-    while (Date.now() - t0 < ms) {
-      await new Promise((r) => setTimeout(r, 120))
-      if (JSON.stringify(this.state[key] ?? null) !== before) return true
-    }
-    return false
-  }
-
-  // ---------------- Googlebook OS desktop UI ----------------
-  /** The Googlebook OS desktop is the standard screen; the classic rail UI is
-   *  the opt-out (設定 → 画面). `bookui` is stored only once the user chooses, so
-   *  a first launch lands on the desktop. */
-  setBookUi(on: boolean) {
-    ls.set('bookui', on ? '1' : '0')
-    this.set({ bookUi: on })
-    this.toast(on ? 'Googlebook OS デスクトップに切り替えました' : 'クラシック表示に切り替えました')
-  }
 
   // ---------------- スマホ操作（リモート／ミラーリング） ----------------
   /** Latest decoded frame from the phone's MediaProjection stream. Held outside

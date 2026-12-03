@@ -12,8 +12,8 @@ android {
         applicationId = "com.orokichi.tsunagu"
         minSdk = 31
         targetSdk = 35
-        versionCode = 14
-        versionName = "1.5.1"
+        versionCode = 15
+        versionName = "1.6.0"
     }
 
     signingConfigs {

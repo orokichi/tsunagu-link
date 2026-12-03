@@ -31,19 +31,40 @@ class NotifListener : NotificationListenerService() {
         }
     }
     private val icons = HashMap<String, String?>()
-    private val seen = HashSet<String>()
+    /** What each live notification last said (title + text), by key. */
+    private val seen = HashMap<String, String>()
 
     override fun onListenerConnected() {
         instance = this
-        activeNotifications?.forEach { seen.add(it.key) }
+        activeNotifications?.forEach { seen[it.key] = signature(it) }
         if (Prefs.paired(this)) runCatching { LinkService.start(this) }
         LinkService.instance?.rewatchMedia()
     }
     override fun onListenerDisconnected() { instance = null }
 
+    private fun signature(sbn: StatusBarNotification): String {
+        val ex = sbn.notification.extras
+        val title = ex.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
+        val text = (ex.getCharSequence(Notification.EXTRA_BIG_TEXT) ?: ex.getCharSequence(Notification.EXTRA_TEXT))?.toString() ?: ""
+        return title + "\u0000" + text
+    }
+
+    /**
+     * A notification is "fresh" (worth alerting the PC about — a desktop
+     * notification while the PC is live, a Web Push while it is not) when its
+     * key is new, OR when an existing notification was updated with different
+     * content and the app did not mark the update as silent
+     * (FLAG_ONLY_ALERT_ONCE). Messaging apps — LINE, Google Messages, Gmail —
+     * keep ONE notification per conversation and update it for every new
+     * message; counting only new keys meant every message after the first
+     * never reached the PC.
+     */
     override fun onNotificationPosted(sbn: StatusBarNotification) {
+        val sig = signature(sbn)
+        val prev = seen.put(sbn.key, sig)
         val j = serialize(sbn) ?: return
-        val fresh = seen.add(sbn.key)
+        val silentUpdate = (sbn.notification.flags and Notification.FLAG_ONLY_ALERT_ONCE) != 0
+        val fresh = prev == null || (prev != sig && !silentUpdate)
         LinkService.instance?.onNotification(j, fresh)
     }
     override fun onNotificationRemoved(sbn: StatusBarNotification) {

@@ -20,5 +20,8 @@ export function applyTheme(seed = '#3F6DF2') {
     const dc = (M as any)[r]
     if (dc) root.setProperty('--md-' + kebab(r), hexFromArgb(dc.getArgb(scheme)))
   }
-  document.querySelector('meta[name=theme-color]')?.setAttribute('content', hexFromArgb((M as any).surfaceContainer.getArgb(scheme)))
+  // The title bar (installed PWA) takes the app base colour so the window
+  // reads as one surface, like a native ChromeOS app.
+  const base = dark ? (M as any).surface : (M as any).surfaceContainerLow
+  document.querySelector('meta[name=theme-color]')?.setAttribute('content', hexFromArgb(base.getArgb(scheme)))
 }

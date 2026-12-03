@@ -32,6 +32,7 @@ const BUILD_ASSETS = []
 const CACHE = 'quicklink-shell-' + BUILD_ID
 const FONT_CACHE = 'quicklink-fonts' // survives builds: fonts never change
 const SHARE_CACHE = 'quicklink-shared' // files received through the share sheet
+const META_CACHE = 'quicklink-meta' // the phone's VAPID key (written by the page)
 const SHARE_DB = 'tsunagu-share' // share metadata, shared with the page (src/share.ts)
 const FONT_HOSTS = ['fonts.googleapis.com', 'fonts.gstatic.com']
 const SHELL = ['/', '/index.html', '/manifest.webmanifest', '/icon.svg',
@@ -56,7 +57,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
     const keys = await caches.keys()
-    await Promise.all(keys.filter((k) => k !== CACHE && k !== FONT_CACHE && k !== SHARE_CACHE).map((k) => caches.delete(k)))
+    await Promise.all(keys.filter((k) => k !== CACHE && k !== FONT_CACHE && k !== SHARE_CACHE && k !== META_CACHE).map((k) => caches.delete(k)))
     await self.clients.claim()
   })())
 })
@@ -195,13 +196,34 @@ async function tellPages(msg) {
 }
 
 // ---- Web Push: a phone notification arrived while the page was closed ----
+// The phone pushes when the Quick Link page is not demonstrably live (closed
+// window, sleeping PC, silent link). It may also have handed the same
+// notification to a half-dead page, so a notification that is already on
+// screen with the same tag and text is not shown (or sounded) twice, and a
+// focused Quick Link window gets it in-app instead.
+async function visibleFocusedClient() {
+  const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
+  return wins.find((w) => w.focused && w.visibilityState === 'visible')
+}
 self.addEventListener('push', (event) => {
   event.waitUntil((async () => {
     let d = {}
     try { d = event.data ? event.data.json() : {} } catch (e) {
       try { d = { text: event.data.text() } } catch (e2) {}
     }
-    const title = d.app ? `${d.app}: ${d.title || '通知'}` : (d.title || 'Quick Link の通知')
+    const title = d.test ? 'Quick Link: テスト通知' : d.app ? `${d.app}: ${d.title || '通知'}` : (d.title || 'Quick Link の通知')
+    const body = d.text || ''
+    const tag = d.key || undefined
+    if (tag) {
+      const shown = await self.registration.getNotifications({ tag }).catch(() => [])
+      if (shown.some((n) => n.body === body && n.title === title)) return
+    }
+    if (!d.test && await visibleFocusedClient()) {
+      // The user is looking at Quick Link: Chrome does not require an OS
+      // notification for a focused page, and the page shows it in its list.
+      await tellPages({ type: 'push_seen', key: d.key || '', title, body })
+      return
+    }
     const actions = []
     if (d.reply) actions.push({ action: 'reply', type: 'text', title: '返信', placeholder: '返信を入力…' })
     for (const [i, t] of (d.actions || []).entries()) {
@@ -209,31 +231,66 @@ self.addEventListener('push', (event) => {
       actions.push({ action: 'a' + i, title: t })
     }
     await self.registration.showNotification(title, {
-      body: d.text || '',
+      body,
       icon: '/icons/icon-192.png',
       badge: '/icons/icon-192.png',
-      tag: d.key || undefined,
-      renotify: !!d.key,
-      data: { key: d.key || '', push: true },
+      tag,
+      renotify: !!tag,
+      timestamp: d.time || Date.now(),
+      data: { key: d.test ? '' : (d.key || ''), push: true },
       actions: actions.length ? actions : undefined,
     })
   })())
 })
 
-// The push service rotated the subscription: re-subscribe with the same
-// VAPID key and queue the new subscription for the page to forward to the
-// phone on its next connection.
+// The push service rotated (or expired) the subscription: re-subscribe with
+// the phone's VAPID key and queue the new subscription for the page to hand
+// to the phone on its next connection. Chrome may give no oldSubscription, so
+// the key the page last used is read from the meta cache.
+async function storedVapid() {
+  try {
+    const c = await caches.open(META_CACHE)
+    const r = await c.match('/__meta/vapid')
+    return r ? (await r.text()).trim() : ''
+  } catch (e) { return '' }
+}
+function b64urlToBytes(s) {
+  const pad = '='.repeat((4 - (s.length % 4)) % 4)
+  const bin = atob((s + pad).replace(/-/g, '+').replace(/_/g, '/'))
+  const u = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i)
+  return u
+}
 self.addEventListener('pushsubscriptionchange', (event) => {
   event.waitUntil((async () => {
     try {
       const old = event.oldSubscription
-      const options = old ? old.options : { userVisibleOnly: true }
-      const sub = await self.registration.pushManager.subscribe(options)
+      let key = old && old.options && old.options.applicationServerKey
+      if (!key) { const v = await storedVapid(); if (v) key = b64urlToBytes(v) }
+      if (!key) return
+      const sub = event.newSubscription || await self.registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key })
       await queueAdd({ kind: 'subscription', subscription: sub.toJSON(), time: Date.now() })
       await tellPages({ type: 'push_queue_changed' })
-    } catch (e) { /* the page re-subscribes on its next sync anyway */ }
+    } catch (e) { /* the page re-subscribes on its next connection anyway */ }
   })())
 })
+
+/** The Quick Link window to use: a focused one, else any window of this app. */
+async function appWindow() {
+  const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
+  return wins.find((w) => w.focused) || wins.find((w) => w.visibilityState === 'visible') || wins[0]
+}
+/** Open (or bring forward) Quick Link on a notification. */
+async function openApp(key) {
+  const win = await appWindow()
+  if (win) {
+    if (key) { try { win.postMessage({ type: 'focus_notif', key }) } catch (e) {} }
+    try { await win.focus() } catch (e) {}
+    return win
+  }
+  const url = key ? '/?notif=' + encodeURIComponent(key) : '/?view=notifs'
+  try { return await self.clients.openWindow(url) } catch (e) { return null }
+}
 
 self.addEventListener('notificationclick', (event) => {
   const n = event.notification
@@ -241,60 +298,38 @@ self.addEventListener('notificationclick', (event) => {
   const fromPush = !!(n.data && n.data.push)
   const action = event.action || ''
   n.close()
-  // A link sent from the phone (\"PC で開く\") whose tab could not be opened
+  // A link sent from the phone (「PC で開く」) whose tab could not be opened
   // directly (popup blocked): the notification click carries the user
   // activation needed to open it.
   if (n.data && n.data.url) { event.waitUntil(self.clients.openWindow(n.data.url).catch(() => {})); return }
   event.waitUntil((async () => {
-    const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
-    const win = wins[0]
-    const post = (msg) => { if (win) win.postMessage(msg) }
+    const win = await appWindow()
+    const index = parseInt(action.slice(1), 10) || 0
 
-    // Replies/actions on a *push* notification (page closed or not live):
-    // the SW cannot reach the phone, so queue them in the offline outbox.
-    // The page flushes the queue as soon as it connects, and we say so.
-    if (fromPush && action === 'reply' && event.reply && key) {
+    // Inline reply typed into the notification.
+    if (action === 'reply' && event.reply && key) {
+      if (win && !fromPush) { win.postMessage({ type: 'notif_reply', key, text: event.reply }); return }
+      // Push (no live page, or a page that may not be connected): the SW
+      // cannot reach the phone, so the page sends it on its next connection.
       await queueAdd({ kind: 'reply', key, text: event.reply, time: Date.now() })
       await tellPages({ type: 'push_queue_changed' })
-      await self.registration.showNotification('Quick Link', {
-        body: '返信を保存しました。Quick Link がスマホに接続した時点で送信します。',
-        icon: '/icons/icon-192.png',
-        tag: 'quicklink-pending-' + key,
+      if (!win) await self.registration.showNotification('Quick Link', {
+        body: '返信を保存しました。Quick Link を開いてスマホにつながると送信します。',
+        icon: '/icons/icon-192.png', tag: 'quicklink-pending-' + key,
       })
-      if (!win) { try { await self.clients.openWindow('/?notif=' + encodeURIComponent(key)) } catch (e) {} }
       return
     }
-    if (fromPush && action.startsWith('a') && key) {
-      await queueAdd({ kind: 'action', key, index: parseInt(action.slice(1), 10) || 0, time: Date.now() })
+    if (action.startsWith('a') && key) {
+      if (win && !fromPush) { win.postMessage({ type: 'notif_action', key, index }); return }
+      await queueAdd({ kind: 'action', key, index, time: Date.now() })
       await tellPages({ type: 'push_queue_changed' })
-      await self.registration.showNotification('Quick Link', {
-        body: '操作を保存しました。Quick Link がスマホに接続した時点で実行します。',
-        icon: '/icons/icon-192.png',
-        tag: 'quicklink-pending-' + key,
+      if (!win) await self.registration.showNotification('Quick Link', {
+        body: '操作を保存しました。Quick Link を開いてスマホにつながると実行します。',
+        icon: '/icons/icon-192.png', tag: 'quicklink-pending-' + key,
       })
-      if (!win) { try { await self.clients.openWindow('/?notif=' + encodeURIComponent(key)) } catch (e) {} }
       return
     }
-
-    if (action === 'reply') {
-      // Inline reply: forward the typed text; without text (unsupported / empty),
-      // fall back to focusing the app's reply box for that notification.
-      // With no window at all the text would be lost, so queue it instead.
-      if (event.reply && key) {
-        if (win) post({ type: 'notif_reply', key, text: event.reply })
-        else await queueAdd({ kind: 'reply', key, text: event.reply, time: Date.now() })
-      } else if (key) post({ type: 'focus_notif', key })
-    } else if (action.startsWith('a') && key) {
-      if (win) post({ type: 'notif_action', key, index: parseInt(action.slice(1), 10) || 0 })
-      else await queueAdd({ kind: 'action', key, index: parseInt(action.slice(1), 10) || 0, time: Date.now() })
-    } else if (key) {
-      post({ type: 'focus_notif', key })
-    }
-    if (win) {
-      try { await win.focus() } catch (e) {}
-    } else if (key) {
-      // Page was closed: reopen the app on the notifications view for this key.
-      try { await self.clients.openWindow('/?notif=' + encodeURIComponent(key)) } catch (e) {}
-    }
+    // Body click (or "reply" without text): open / focus the app on it.
+    await openApp(key)
   })())
 })

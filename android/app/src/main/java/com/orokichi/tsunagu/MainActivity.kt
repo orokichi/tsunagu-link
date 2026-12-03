@@ -236,24 +236,30 @@ fun PairScreen(onPaired: () -> Unit) {
 }
 
 /* ---------------- Home ---------------- */
-data class Perm(val icon: ImageVector, val title: String, val desc: String, val perms: List<String> = emptyList(), val special: String? = null)
+data class Perm(val icon: ImageVector, val title: String, val desc: String, val perms: List<String> = emptyList(), val special: String? = null, val group: String = GROUP_LINK)
+
+const val GROUP_LINK = "通知・メッセージ・通話"
+const val GROUP_FILES = "写真とファイル"
+const val GROUP_DEVICE = "探す・スマホ操作"
+const val GROUP_SYSTEM = "システム"
+val PERM_GROUPS = listOf(GROUP_LINK, GROUP_FILES, GROUP_DEVICE, GROUP_SYSTEM)
 
 val PERMS = listOf(
     Perm(Icons.Rounded.Notifications, "通知のミラー", "スマホの通知を PC に表示・返信・消去", special = "listener"),
     Perm(Icons.Rounded.Sms, "メッセージ (SMS)", "SMS の閲覧・PC からの送信・受信通知", listOf(Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS, Manifest.permission.RECEIVE_SMS)),
     Perm(Icons.Rounded.Call, "通話", "通話履歴・PC から発信・着信通知・拒否", listOf(Manifest.permission.READ_CALL_LOG, Manifest.permission.READ_PHONE_STATE, Manifest.permission.CALL_PHONE, Manifest.permission.ANSWER_PHONE_CALLS)),
     Perm(Icons.Rounded.Contacts, "連絡先", "番号に名前を表示", listOf(Manifest.permission.READ_CONTACTS)),
-    Perm(Icons.Rounded.PhotoLibrary, "写真と動画", "最近の写真・動画を PC で閲覧・保存", listOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO), special = "media"),
-    Perm(Icons.Rounded.Folder, "エクスプローラー（全ファイル）", "スマホ内のファイルを PC から閲覧・送受信・削除・名前変更", special = "allfiles"),
-    Perm(Icons.Rounded.MyLocation, "位置情報", "「探す」でスマホの現在地を PC の地図（OpenStreetMap）に表示", listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)),
-    Perm(Icons.Rounded.LocationSearching, "位置情報（常に許可）", "アプリを開いていないときも「探す」で現在地を取得します", special = "location_always"),
-    Perm(Icons.Rounded.TouchApp, "ユーザー補助（リモート操作）", "PC の「スマホ操作」からタップ・スワイプ・文字入力・戻る／ホームで操作します", special = "accessibility"),
-    Perm(Icons.Rounded.ScreenShare, "画面ミラーリング", "PC にスマホの画面を表示します。ユーザー補助がオンなら、許可のダイアログを出さずにそのまま映ります（なめらかモードだけ毎回確認）", special = "projection"),
+    Perm(Icons.Rounded.PhotoLibrary, "写真と動画", "最近の写真・動画を PC で閲覧・保存", listOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO), special = "media", group = GROUP_FILES),
+    Perm(Icons.Rounded.Folder, "エクスプローラー（全ファイル）", "スマホ内のファイルを PC から閲覧・送受信・削除・名前変更", special = "allfiles", group = GROUP_FILES),
+    Perm(Icons.Rounded.MyLocation, "位置情報", "「探す」でスマホの現在地を PC の地図（OpenStreetMap）に表示", listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), group = GROUP_DEVICE),
+    Perm(Icons.Rounded.LocationSearching, "位置情報（常に許可）", "アプリを開いていないときも「探す」で現在地を取得します", special = "location_always", group = GROUP_DEVICE),
+    Perm(Icons.Rounded.TouchApp, "ユーザー補助（リモート操作）", "PC の「スマホ操作」からタップ・スワイプ・文字入力・戻る／ホームで操作します", special = "accessibility", group = GROUP_DEVICE),
+    Perm(Icons.Rounded.ScreenShare, "画面ミラーリング", "PC にスマホの画面を表示します。ユーザー補助がオンなら、許可のダイアログを出さずにそのまま映ります（なめらかモードだけ毎回確認）", special = "projection", group = GROUP_DEVICE),
     Perm(Icons.Rounded.NotificationsActive, "アプリの通知", "受信ファイル・リンク・鳴らす機能の通知", listOf(Manifest.permission.POST_NOTIFICATIONS)),
-    Perm(Icons.Rounded.BatterySaver, "バックグラウンドで常時接続", "電池の最適化を除外して接続を維持", special = "battery"),
-    Perm(Icons.Rounded.OpenInNew, "リンクを直接開く", "PC から送ったリンクを即座に開く（他のアプリの上に表示）", special = "overlay"),
-    Perm(Icons.Rounded.ScreenRotation, "システム設定の変更", "PC のクイック設定から自動回転を切り替え", special = "write_settings"),
-    Perm(Icons.Rounded.DoNotDisturbOn, "サイレントモードへのアクセス", "PC からマナーモード（ミュート）とサイレントモードを切り替え", special = "dnd"),
+    Perm(Icons.Rounded.BatterySaver, "バックグラウンドで常時接続", "電池の最適化を除外して接続を維持", special = "battery", group = GROUP_SYSTEM),
+    Perm(Icons.Rounded.OpenInNew, "リンクを直接開く", "PC から送ったリンクを即座に開く（他のアプリの上に表示）", special = "overlay", group = GROUP_SYSTEM),
+    Perm(Icons.Rounded.ScreenRotation, "システム設定の変更", "PC のクイック設定から自動回転を切り替え", special = "write_settings", group = GROUP_SYSTEM),
+    Perm(Icons.Rounded.DoNotDisturbOn, "サイレントモードへのアクセス", "PC からマナーモード（ミュート）とサイレントモードを切り替え", special = "dnd", group = GROUP_SYSTEM),
 )
 
 fun granted(ctx: Context, p: Perm): Boolean = when (p.special) {
@@ -302,14 +308,21 @@ fun HomeScreen(onUnpair: () -> Unit) {
         BoxWithConstraints(Modifier.padding(pad).fillMaxSize()) {
             val twoPane = maxWidth >= 600.dp
             val gutter = if (maxWidth >= 840.dp) 24.dp else 16.dp
+            // Same order and section titles as the PC app: 接続 → この PC →
+            // PC への通知 → 連携する機能 → ヘルプ.
             val primary: @Composable ColumnScope.() -> Unit = {
+                SectionTitle("接続")
                 StatusHero(connected, via)
                 QuickActions(connected, onFiles = { pick.launch(arrayOf("*/*")) }, onClip = { ctx.startActivity(Intent(ctx, ClipActivity::class.java)) })
-                PcCard(connected)
                 TransfersCard(transfers)
+                SectionTitle("この PC")
+                PcCard(connected)
+                SectionTitle("PC への通知")
+                PushCard(tick)
             }
             val secondary: @Composable ColumnScope.() -> Unit = {
                 PermissionsSection(tick, request = { req.launch(it) })
+                SectionTitle("ヘルプ")
                 TipsCard()
                 val ver = remember { runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() }
                 if (ver != null) Text("Quick Link v$ver", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -336,6 +349,72 @@ fun HomeScreen(onUnpair: () -> Unit) {
         confirmButton = { TextButton(onClick = { confirmUnpair = false; onUnpair() }) { Text("解除") } },
         dismissButton = { TextButton(onClick = { confirmUnpair = false }) { Text("キャンセル") } }
     )
+}
+
+/** One section heading, used for every group on the screen. */
+@Composable
+fun SectionTitle(title: String, subtitle: String? = null) {
+    Column(Modifier.fillMaxWidth().padding(start = 8.dp, top = 12.dp, bottom = 2.dp)) {
+        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+        if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/**
+ * Web Push status: how many PC browsers can be reached while their Quick Link
+ * window is closed, what the push service answered last time, and a test send
+ * that goes through exactly the same path as a real notification.
+ */
+@Composable
+fun PushCard(tick: Int) {
+    val ctx = LocalContext.current
+    val cs = MaterialTheme.colorScheme
+    var refresh by remember { mutableIntStateOf(0) }
+    var busy by remember { mutableStateOf(false) }
+    val count = remember(tick, refresh) { WebPushStore.subscriptions(ctx).size }
+    val last = remember(tick, refresh) { WebPushStore.lastResult(ctx) }
+    val batteryOk = remember(tick) { ctx.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(ctx.packageName) }
+    val listenerOk = remember(tick) { NotifListener.enabled(ctx) }
+    Card(shape = RoundedCornerShape(32.dp), colors = CardDefaults.cardColors(containerColor = cs.surfaceContainerLowest), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                Box(Modifier.size(48.dp).clip(if (count > 0) MaterialShapes.Cookie9Sided.toShape() else CircleShape)
+                    .background(if (count > 0) cs.primaryContainer else cs.surfaceContainerHigh), contentAlignment = Alignment.Center) {
+                    Icon(if (count > 0) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsOff, null,
+                        tint = if (count > 0) cs.onPrimaryContainer else cs.onSurfaceVariant)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text("PC のアプリを閉じていても通知", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(if (count > 0) "$count 個のブラウザに届けます" else "PC の Quick Link で「閉じていても通知を受け取る」をオンにすると登録されます",
+                        style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
+                }
+            }
+            if (last != null) {
+                val st = last.optInt("status")
+                val ok = st in 200..299
+                val time = android.text.format.DateFormat.format("M/d HH:mm", last.optLong("time")).toString()
+                val what = when {
+                    ok -> "成功"
+                    st < 0 -> "失敗（通信エラー）"
+                    st == 403 -> "失敗（鍵が一致しません。PC を一度開くと登録し直します）"
+                    st == 404 || st == 410 -> "失敗（PC 側の登録が無効になりました。PC を一度開くと登録し直します）"
+                    else -> "失敗（HTTP $st）"
+                }
+                Text("前回の送信 $time: $what", style = MaterialTheme.typography.bodySmall, color = if (ok) cs.onSurfaceVariant else cs.error)
+            }
+            if (!listenerOk) Text("「通知のミラー」（通知へのアクセス）を許可すると、スマホの通知を PC に送れます。", style = MaterialTheme.typography.bodySmall, color = cs.error)
+            if (!batteryOk) Text("画面オフ中も確実に届けるには、「バックグラウンドで常時接続」（電池の最適化の除外）を許可してください。", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+            FilledTonalButton(
+                onClick = {
+                    val svc = LinkService.instance
+                    if (svc != null) { busy = true; svc.pushTestFromPhone { busy = false; refresh++ } }
+                },
+                enabled = count > 0 && !busy, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth().height(52.dp)
+            ) {
+                Icon(Icons.Rounded.NotificationsActive, null); Spacer(Modifier.width(8.dp)); Text(if (busy) "送信中…" else "テスト通知を PC に送る")
+            }
+        }
+    }
 }
 
 @Composable
@@ -488,16 +567,20 @@ fun PermissionsSection(tick: Int, request: (Array<String>) -> Unit) {
     val ctx = LocalContext.current
     val states = remember(tick) { PERMS.map { granted(ctx, it) } }
     val missing = PERMS.filterIndexed { i, p -> !states[i] && (p.special == null || p.special == "media") }.flatMap { it.perms }
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp, start = 4.dp)) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 12.dp, start = 8.dp)) {
         Column(Modifier.weight(1f)) {
-            Text("連携する機能", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Black)
+            Text("連携する機能", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
             Text("${states.count { it }} / ${PERMS.size} 件を許可済み", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (missing.isNotEmpty()) Button(onClick = { request(missing.toTypedArray()) }, shapes = ButtonDefaults.shapes()) { Text("まとめて許可") }
     }
-    Card(shape = RoundedCornerShape(36.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest)) {
+    PERM_GROUPS.forEach { group ->
+    Text(group, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 12.dp, top = 4.dp))
+    Card(shape = RoundedCornerShape(32.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest)) {
         Column(Modifier.padding(vertical = 8.dp)) {
             PERMS.forEachIndexed { i, p ->
+                if (p.group != group) return@forEachIndexed
                 val ok = states[i]
                 ListItem(
                     leadingContent = {
@@ -516,6 +599,7 @@ fun PermissionsSection(tick: Int, request: (Array<String>) -> Unit) {
                 )
             }
         }
+    }
     }
 }
 

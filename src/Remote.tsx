@@ -162,15 +162,15 @@ export default function Remote() {
   ]
 
   return (
-    <div className="rp pane">
-      <header className="rp-head">
+    <div className="page rp">
+      <header className="page-h rp-head">
         <div className="rp-title">
-          <h2 className="display-s">スマホ操作</h2>
+          <h1 className="page-title">スマホ操作</h1>
           <span className="muted small">{s.device?.name || 'スマートフォン'} · ミラーリングとリモート操作</span>
         </div>
         <div className="rp-chips">
-          <span className={'via-chip ' + (acc ? 'lan' : '')}><Icon n={acc ? 'check_circle' : 'lock'} />ユーザー補助 {acc ? 'オン' : 'オフ'}</span>
-          <span className={'via-chip ' + (live ? 'lan' : '')}><Icon n={live ? 'screen_share' : 'screen_share'} />{live ? `ミラーリング中 ${fps} fps` : 'ミラーリング停止'}</span>
+          <span className={'chip' + (acc ? ' ok' : '')}><Icon n={acc ? 'check_circle' : 'lock'} />ユーザー補助 {acc ? 'オン' : 'オフ'}</span>
+          <span className={'chip' + (live ? ' ok' : '')}><Icon n={live ? 'screen_share' : 'screen_share'} />{live ? `ミラーリング中 ${fps} fps` : 'ミラーリング停止'}</span>
           <button className="icon-btn sm" title="状態を再取得" onClick={() => link.remoteRefresh()}><Icon n="refresh" /></button>
         </div>
       </header>
@@ -180,7 +180,7 @@ export default function Remote() {
           <Icon n="phonelink_off" />
           <div>
             <b>スマートフォンに接続していません</b>
-            <p className="small muted">設定 →「接続方法」でスマートフォンとつないでから、この画面を使います。つながると、画面の状態と許可状態がここに出ます。</p>
+            <p className="small muted">スマートフォンとつないでから、この画面を使います。つながると、画面の状態と許可状態がここに出ます。</p>
           </div>
           <button className="btn tonal" onClick={() => link.remoteRefresh()}><Icon n="refresh" />状態を確認</button>
         </section>
@@ -238,7 +238,7 @@ export default function Remote() {
             </button>
           </div>
           {live && <p className="muted small">{r.mode === 'accessibility' ? 'ユーザー補助で取得中（ポップアップなし・Android の制限で毎秒 3 コマ程度）' : 'MediaProjection で取得中（なめらか）'}</p>}
-          {r.w > 0 && <p className="muted small">スマホの解像度 {r.w} × {r.h} · 長辺 720px に縮小して JPEG で送信{live ? ` · 約 ${fps} fps` : ''}</p>}
+          {r.w > 0 && <p className="muted small">スマホの解像度 {r.w} × {r.h} · 縮小した JPEG で送信{live ? ` · 約 ${fps} fps` : ''}</p>}
           <div className="rp-side-row">
             <span className="muted small">キーボード</span>
             <button className={'btn ' + (kb ? 'filled' : 'tonal')} role="switch" aria-checked={kb} onClick={() => setKb((v) => !v)}>

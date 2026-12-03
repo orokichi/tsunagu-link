@@ -146,6 +146,21 @@ object WebPushStore {
 
     private fun readRaw(c: Context): JSONArray =
         runCatching { JSONArray(prefs(c).getString(KEY_SUBS, "[]")) }.getOrDefault(JSONArray())
+
+    // ---- Last delivery result (shown on both the phone and the PC) ----
+    private const val KEY_LAST = "last_result"
+
+    /** Records what the push service answered for the most recent push. Only
+     *  the HTTP status, the push service's host and a short reason are kept —
+     *  never the endpoint path, keys or payload. */
+    fun recordResult(c: Context, status: Int, host: String, error: String?) {
+        val o = JSONObject().put("status", status).put("host", host).put("time", System.currentTimeMillis())
+        if (!error.isNullOrBlank()) o.put("error", error.take(160))
+        prefs(c).edit().putString(KEY_LAST, o.toString()).apply()
+    }
+
+    fun lastResult(c: Context): JSONObject? =
+        runCatching { prefs(c).getString(KEY_LAST, null)?.let { JSONObject(it) } }.getOrNull()
 }
 
 /**
@@ -164,17 +179,50 @@ object WebPushSender {
     private const val TTL_SECONDS = 3600
     private const val MAX_PAYLOAD_BYTES = 3000
 
-    fun sendToAll(c: Context, item: JSONObject) {
-        val subs = WebPushStore.subscriptions(c)
-        if (subs.isEmpty()) return
-        val payload = payloadFor(item)
+    private const val TAG = "QuickLinkPush"
+
+    /** Pushes one phone notification to every registered PC browser. Returns
+     *  the last HTTP status (201 = accepted), -1 on a network/crypto error, or
+     *  0 when no PC has registered a subscription yet. Must run off the main
+     *  thread (network I/O). */
+    fun sendToAll(c: Context, item: JSONObject): Int = deliver(c, WebPushStore.subscriptions(c), payloadFor(item))
+
+    /** 「テスト通知」: the same path as a real notification, so a 201 here
+     *  proves VAPID, encryption and the push service all accept this phone. */
+    fun sendTest(c: Context, endpoint: String = ""): Int {
+        val subs = WebPushStore.subscriptions(c).filter { endpoint.isEmpty() || it.endpoint == endpoint }
+        val payload = JSONObject()
+            .put("push", true).put("test", true).put("app", "Quick Link")
+            .put("title", "テスト通知").put("text", "スマホから PC へのプッシュ通知は正常に届いています")
+            .put("key", "quicklink-test").put("time", System.currentTimeMillis())
+            .put("reply", false).put("actions", JSONArray())
+            .toString()
+        return deliver(c, subs, payload)
+    }
+
+    private fun deliver(c: Context, subs: List<PushSubscriptionData>, payload: String): Int {
+        if (subs.isEmpty()) return 0
+        var last = -1
         for (sub in subs) {
-            val status = runCatching { send(c, sub, payload) }.getOrDefault(-1)
-            if (status == 404 || status == 410) {
+            val host = runCatching { URL(sub.endpoint).host }.getOrDefault("")
+            val (status, error) = try {
+                send(c, sub, payload)
+            } catch (e: Exception) {
+                -1 to (e.javaClass.simpleName + ": " + (e.message ?: ""))
+            }
+            last = status
+            android.util.Log.i(TAG, "push to $host -> $status ${error ?: ""}")
+            WebPushStore.recordResult(c, status, host, error)
+            when (status) {
                 // The push service says this subscription is gone for good.
-                WebPushStore.removeSubscription(c, sub.token, sub.endpoint)
+                404, 410 -> WebPushStore.removeSubscription(c, sub.token, sub.endpoint)
+                // 403: the subscription was made for another VAPID key (e.g. the
+                // app's data was cleared). Drop it; the PC re-subscribes with the
+                // current key the next time it connects.
+                403 -> WebPushStore.removeSubscription(c, sub.token, sub.endpoint)
             }
         }
+        return last
     }
 
     private fun payloadFor(item: JSONObject): String {
@@ -206,7 +254,9 @@ object WebPushSender {
 
     private fun truncate(s: String, max: Int) = if (s.length <= max) s else s.substring(0, max)
 
-    private fun send(c: Context, sub: PushSubscriptionData, payload: String): Int {
+    /** One POST to the browser's push service. Returns the HTTP status and,
+     *  for an error answer, the first part of the push service's reason. */
+    private fun send(c: Context, sub: PushSubscriptionData, payload: String): Pair<Int, String?> {
         val (publicKey, privateKey) = WebPushStore.keyPair(c)
         val body = encrypt(sub.p256dh, sub.auth, payload.toByteArray(Charsets.UTF_8))
         val jwt = vapidJwt(sub.endpoint, privateKey, publicKey)
@@ -215,9 +265,13 @@ object WebPushSender {
             connectTimeout = 15_000
             readTimeout = 15_000
             doOutput = true
+            instanceFollowRedirects = false
+            useCaches = false
+            // The exact body length, streamed as such (a hand-set Content-Length
+            // header is not reliably honoured by HttpURLConnection).
+            setFixedLengthStreamingMode(body.size)
             setRequestProperty("Content-Encoding", "aes128gcm")
             setRequestProperty("Content-Type", "application/octet-stream")
-            setRequestProperty("Content-Length", body.size.toString())
             setRequestProperty("TTL", TTL_SECONDS.toString())
             setRequestProperty("Urgency", "high")
             setRequestProperty("Authorization", "vapid t=$jwt, k=$publicKey")
@@ -225,8 +279,10 @@ object WebPushSender {
         try {
             conn.outputStream.use { it.write(body) }
             val code = conn.responseCode
-            runCatching { (if (code >= 400) conn.errorStream else conn.inputStream)?.readBytes() }
-            return code
+            val answer = runCatching {
+                (if (code >= 400) conn.errorStream else conn.inputStream)?.readBytes()?.toString(Charsets.UTF_8)
+            }.getOrNull()
+            return code to (if (code >= 400) answer?.trim()?.take(160) else null)
         } finally {
             conn.disconnect()
         }
